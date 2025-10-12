@@ -228,8 +228,71 @@
 #
 ################################################################################
 
+from pyhive import hive
+import pyarrow.fs as fs
+
+
+HIVE_HOST = "63.178.166.42"
+HIVE_DB   = "default"
+CSV_FILE  = "hdfs:///data/hvr/20251012150517062-outpatient_provider.csv"
+TBL       = "outpatient_provider"
+
 def main():
-    print("Hello from hvrhiveagent!")
+    hdfs = fs.HadoopFileSystem(host='63.178.166.42', port=9000, user='ubuntu')
+    # List directory contents
+    for info in hdfs.get_file_info(fs.FileSelector('/data/hvr')):
+        print(info.path)
+
+    # Read file
+    with hdfs.open_input_file('/data/hvr/20251012150526254-physician_visits.csv') as f:
+       data = f.read()
+       print(data)
+    
+    columns = """
+        id BIGINT,
+        apc STRING,
+        provider_id BIGINT,
+        provider_name STRING,
+        provider_street_address STRING,
+        provider_city STRING,
+        provider_state STRING,
+        provider_zip_code STRING,
+        hospital_referral_region_hrr_description STRING,
+        outpatient_services BIGINT,
+        average_estimated_submitted_charges DOUBLE,
+        average_total_payments DOUBLE
+    """
+    
+
+    conn = hive.Connection(host=HIVE_HOST, port=10000, username="ubuntu", database=HIVE_DB)
+    cur  = conn.cursor()
+    print("Connected to Hive")
+    cur.execute(f"DROP TABLE IF EXISTS {TBL}")
+    print(f"Dropped table {TBL} if it existed")
+    cur.execute(f"""
+        CREATE TABLE {TBL} (
+        {columns}
+        )
+        ROW FORMAT SERDE 'org.apache.hadoop.hive.serde2.OpenCSVSerde'
+        WITH SERDEPROPERTIES (
+        "separatorChar" = ",",
+        "quoteChar"     = '"',
+        "escapeChar"    = "\\\\"
+        )
+        STORED AS TEXTFILE
+        TBLPROPERTIES ("skip.header.line.count"="1")
+    """)
+    print(f"Created table {TBL}")
+    # Moves (or copies, depending on HDFS permissions) the file into the table's storage location
+    cur.execute(f"LOAD DATA INPATH '{CSV_FILE}' INTO TABLE {TBL}")
+    print(f"Loaded data from {CSV_FILE} into table {TBL}")
+    
+    cur.execute(f"SELECT COUNT(*) FROM {TBL}")
+    row_count = cur.fetchone()[0]
+    print(f"Table {TBL} has {row_count} rows")
+    cur.close()
+    conn.close()
+
 
 
 if __name__ == "__main__":

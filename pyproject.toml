@@ -5,5 +5,8 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
+    "pyarrow>=21.0.0",
     "pyhive>=0.7.0",
+    "thrift>=0.22.0",
+    "thrift-sasl>=0.4.3",
 ]

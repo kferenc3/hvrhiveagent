@@ -1,9 +1,6 @@
 #!python3
 
 ################################################################################
-# Resources:
-#  https://github.com/dropbox/PyHive
-################################################################################
 # 
 # NAME
 #     hvrhiveagent.py - HVR Hive agent plugin script
@@ -16,284 +13,567 @@
 #     This script can be used to send table rows into Hive tables
 #
 # OPTIONS
-#     -b           - map HVR bool to Databricks bool
-#     -c <context> - name of the context used in the refresh
-#     -d <name>    - name of the SoftDelete column, default is 'is_deleted'
-#     -D <name>    - name of the SoftDelete column, default is 'is_deleted'
-#                    if specified with "-D", the target table has this column
-#     -E <envvar>  - pass an environment variable
-#     -h           - downshift the target table names (HVR_BASE_NAMES)
-#     -i <collist> - if '-r', these (Extra) columns are not in target
-#     -l           - downshift {hvr_tbl_name} in HVR_DBRK_EXTERNAL_LOC
-#     -m           - map NUMBER with prec<=10 and scale=0 to INTEGER
-#     -n - use INSERT for DML inserts insetad of MERGE.   This could improve 
-#          perofromance but potentially cause OOS after a refresh.  The MERGE 
-#          statement is Resilient.   Tables in Databricks do not have a UK.
-#     -o <name>    - name of the hvr_op column, default is 'op_type'
-#     -O <name>    - name of the hvr_op column, default is 'op_type'
-#                    if specified with "-O", the target table has this column
-#     -p - preserve target data during refresh
-#     -r - create (re-create) tables during refresh    
-#     -t - target is timekey
-#     -x - if HVR6, bypass SSL certificate verification
-#     -w - use wasb syntax for files in adls file system
 #
 # ENVIRONMENT VARIABLES
 #     The following environment variables are required for correct operation of
 #     the agent, or influence the behavior of the agent:
-#
-#     HVR_FILE_LOC          (required)
-#        This varibale sets a location of files to be sent
-#  
-#     HVR_TBL_NAMES         (required)       
-#        This  variable contains list of tables
-#  
-#     HVR_BASE_NAMES         (required)       
-#        This  variable contains list of tables
-#  
-#     HVR_TBL_KEYS         (required)       
-#        This  variable contains list of key columns
-#  
-#     HVR_COL_NAMES         (required)       
-#        This  variable contains list of columns
-#  
-#     HVR_SCHEMA            (optional)       
-#        This  variable sets schema name
-#    
-#     HVR_FILE_NAMES        (required)
-#        This  variable contains list of files transfered into HDFS.
-#        If empty - intergarion process is  omitted
-#
-#     HVR_DBRK_ADAPT_DDL_ADD_COL (optional)
-#        If set to 'on', and if script detects columns in HVR_COL_NAMES_BASE that do
-#        do not exist in the target table, the script will add them to the target.
-#
-#     HVR_DBRK_DSN               (required, unless overridden by HVR_DBRK_CONNECT_STRING)
-#        Provides the DSN for the connection to Databricks
-#
-#     HVR_DBRK_CONNECT_STRING    (optional)
-#        If specified will be used as the connect string for the connection
-#        to Databricks, if set HVR_DBRK_DSN will be ignored
-#
-#     HVR_DBRK_CONNECT_TIMEOUT   (optional)
-#        The time, in seconds, to set the timeout in the ODBC connect call.
-#
-#     HVR_DBRK_DATABASE          (optional)
-#        If set the script will apply all changes to this database. 
-#
-#     HVR_DBRK_FILESTORE_ID      (optional)
-#        The access ID for the S3 cloud storage
-#
-#     HVR_DBRK_FILESTORE_KEY     (optional)
-#        The access key for the S3 or BLOB storage
-#
-#     HVR_DBRK_FILESTORE_REGION  (optional)
-#        The region of the S3 cloud storage
-#
-#     HVR_DBRK_FILESTORE_OPS     (optional)
-#        Valid values:
-#            'check', 'delete', 'none', '+cleanup'
-#        By default the script accesses the filestore to:
-#            - 'check' that the files passed in HVR_FILE_NAMES are there.  If the connector
-#              was interrupted (suspend integrate), then the files might not exist when
-#              the connector is restarted
-#            - 'delete' the files after the table has been integrated
-#        If set to '+cleanup', the connector will 'check' and 'delete'.  In addition it will
-#        remove all the files found in the location during the check step that are not a part
-#        of this integrate cycle for this table. Note that the '+cleanup' option is valid 
-#        only for Azure filestore where HVR_DBRK_FILE_EXPR is defined and the folder defined
-#        in HVR_DBRK_FILE_EXPR includes {hvr_tbl_name}.
-#
-#     HVR_DBRK_SKIP_TABLES       (optional)
-#        If set, don't process the named tables.  Useful if a table is removed from replication
-#        and integrate still calls this script with that table's info. Comma separated list.
-#
-#     HVR_DBRK_TIMEKEY           (optional)
-#        If set to 'ON', changes are appended to target
-#
-#     HVR_DBRK_EXTERNAL_LOC      (optional)
-#        If specified, and refresh with create table, create an external Delta table.
-#
-#     HVR_DBRK_UNMANAGED_BURST   (optional)
-#        If set to 'ON', create the burst table as external; location pointing to
-#        integrate staging folder.
-#
-#     HVR_DBRK_FILE_EXPR         (optional)
-#        The Integrate /RenameExpression if set
-#
-#     HVR_DBRK_FILEFORMAT        (optional)
-#        By default the script assumes CSV format.
-#
-#     HVR_DBRK_DELIMITER         (optional)
-#        The value of /FieldSeparator from the FileFormat action, if set
-#
-#     HVR_DBRK_INCREMENTAL_LOAD  (optional)
-#        Designed to be used where the refresh selects the set of new changes and
-#        writes them to a file, a separate agent writes the changes to a burst table,
-#        then this script applies the changes.  When called for refresh the script
-#        runs an abbreviated integrate.
-#
-#        The required environment variables for this mode are:
-#            HVR_HOME
-#            HVR_CONFIG
-#            HVR_BASE_NAMES
-#            HVR_COL_NAMES_BASE
-#            HVR_DBRK_DATABASE
-#            HVR_DBRK_DSN
-#            HVR_DBRK_TRACE
-#            HVR_TBL_KEYS_BASE
-#            HVR_TBL_NAMES
-#
-#     HVR_DBRK_LINE_SEPARATOR    (optional)
-#        The value of /LineSeparator from the FileFormat action, if set
-#
-#     HVR_DBRK_LOAD_BURST_DELAY  (optional)
-#        If set, the number of seconds that the script will wait before loading
-#        the burst table after creating it.
-#
-#     HVR_DBRK_MERGE_DELAY       (optional)
-#        If set, the number of seconds that the script will wait before merging from
-#        the burst table to the target table.
-#
-#     HVR_DBRK_HVRCONNECT        (required for '-r' option)
-#        The connection string for connecting to the HVR repository, in base64. 
-#        This is the same string that is to run hvrinit or hvrrefresh from the
-#        command line - the 'hubdb' part of the runtime options for many HVR 
-#        commands.   
-#
-#     HVR_DBRK_PARTITION_<tablename> (optional)
-#        Define the partition columns for <tablename>.  Note that this only affects refresh.
-#
-#     HVR_DBRK_REFRESH_RESTRICT  (optional)
-#        If set during refresh the connector will delete from <target> where <refresh restrict>
-#        instead of truncating the target table.  This option is not compatible with "-r"
-#
-#     HVR_DBRK_TARGET_NAMES      (optional)
-#        Can be used to define the target table name.  Format is:
-#           hvr_tbl_name=<name>[:hvr_tbl_name=<name>]...
-#        The script supports environment variables named HVR_DBRK_TARGET_NAMES_[*] where
-#        [*] indicates any substring.
-#
-#     HVR_DBRK_PARALLEL          (optional)
-#        If set, and if running on a POSIX OS, the tables will be processed in parallel.
-#
-#     HVR_DBRK_TBLPROPERTIES     (optional)
-#        By default the connector sets the following table properties during refresh:
-#            autoOptimize.optimizeWrite = true, autoOptimize.autoCompact = true
-#        If this Environment variable is set, the connector will replace the default
-#        table properties settings with the configured table properties.  Note that
-#        to disable the connector setting any table properties, set this Environment
-#        variable to '' or "".
-#
-#     HVR_DBRK_SOFTDELETE_NOKEY_DUPS  (optional)
-#        Use special logic to merge the deleted rows into a SoftDelete table with
-#        no key (all columns are key so updates are always deletes/inserts).
-#        The Environment variable takes a list of table names separated by a
-#        comma.
-#
-#     HVR_DBRK_SOFTDELETE_NOKEY_DUPS_MODE (optionsl)
-#        Used to define how deletes are modified for tables in
-#        HVR_DBRK_SOFTDELETE_NOKEY_DUPS. If not defined, or set to 0, the script uses
-#        a simpler merge syntax that it otherwise uses.   This, if it works, is the
-#        most performant option.  If set to 1, the script selects all the deleted rows
-#        into memory and then updates the target table.  The script calls the odbc
-#        executemany method for this option.   If set to 2, the script also selects
-#        all the deleted rows into memory and then updates the target table one row
-#        at a time.  This is the least performant option, added in case of need for
-#        diagnostic purposes.
-#
-#     HVR_DBRK_MULTIDELETE  (advanced,optional, default:'')
-#        The agent supports multi-delete operations that are outputted by the
-#        SAPXForm module.  A multi-delete operation has an incomplete key.  For
-#        the agent to implement the multi-delete using SQL it needs to know 
-#        which operations are multi-delete and which columns are missing.
-#        If the "-m" option is specified then by default the hvrbigqueryagent
-#        will process all deletes for tables BSEG, BSET & BSEM as soft deletes,
-#        defining the where clause with all the key columns except PAGENO.
-#        The HVR_GBQ_MULTIDELETE env var allows the user to configure this
-#        behavior for additional tables if necessary.  
-#           <tablename>:<column list>;<tablename>:<column list>; . . 
-#        For example:
-#           TAB1:COL77;TAB2:COL33
-#
-#     HVR_DBRK_TRACE             (optional)
-#        Enables tracing of the AgentPlugin
-#           1 - logs each step being performed
-#           2 - added detail such as the exact SQL being run
-#           3 - added logging of runtime environment
-#           3 - trace decoding & parsing of HVR connection
+#       
+#     HVR_HIVEAGENT_TRACE (optional)
+#         Enables tracing of the AgentPlugin
+#           0 - No tracing. Only basic information are logged (default)
+#           1 - Warnings are logged in addition to level 0
+#           2 - Detailed debug level tracing
 #
 # CHANGE_LOG
 #     99/99/2025 FK: Initial release
 #
 ################################################################################
+'''
+HVR environment variables that can be useful:
+    'HVR_AGENT_BEGIN_TSTAMP', 
+	'HVR_BASE_NAMES'
+	'HVR_COL_NAMES': <tables delimited by :, cols delimited by ,>, 
+	'HVR_COL_NAMES_BASE'
+	'HVR_CONFIG'
+	'HVR_DAEMON'
+	'HVR_FILE_LOC': 'hdfs://63.178.166.42:9000/data/hvr', 
+	'HVR_HOME'
+	'HVR_HUB'
+	'HVR_JOB_NAME'
+	'HVR_JOB_RETRIES'
+	'HVR_LOC_STATEDIR'
+	'HVR_SCHED_PID'
+	'HVR_SCHED_SESS_TIMEO'
+	'HVR_TBL_KEYS'
+	'HVR_TBL_KEYS_BASE'
+	'HVR_TBL_NAMES'
+	'HVR_TMP'
+	'HVR_VERSION'
+'''
 
-from pyhive import hive
+import os
+import sys
+import requests
 import pyarrow.fs as fs
+from pyhive import hive
+import logging
+import time
+import json
+import csv
+import re
+from dotenv import load_dotenv
 
+load_dotenv()
+#############################
+# Logging configuration
+LOGGER = logging.getLogger("hvrhiveagent")
+formatter = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(lineno)d - %(message)s ")
+LOG_LEVELS = {
+        0: "INFO",                    # Logging disabled
+        1: "WARNING",
+        2: "DEBUG",
+    }
+console_handler = logging.StreamHandler(sys.stdout)
+console_handler.setFormatter(formatter)
+LOGGER.addHandler(console_handler)
+LOGGER.setLevel(logging.INFO)
+#############################
 
-HIVE_HOST = "63.178.166.42"
-HIVE_DB   = "default"
-CSV_FILE  = "hdfs:///data/hvr/20251012150517062-outpatient_provider.csv"
-TBL       = "outpatient_provider"
+#############################
+# These are temporary until development
+HIVE_HOST = os.environ.get("HIVE_HOST", '')
+HIVE_DB   = os.environ.get("HIVE_DB", '')
+HIVE_USER = os.environ.get("HIVE_USER", '')
+CSV_FILE  = "hdfs:///data/hvr/20251013115938391-outpatient_provider.csv"
+TBL       = "patient_profile"
+#############################
+
+VERSION = "0.1"
+DELTA_BURST_SUFFIX     = "__bur"
+UNMANAGED_BURST_SUFFIX = "__umb"
+
+class FileOps:
+    CHECK       = 0x01
+    DELETE      = 0x02
+    CLEANUP     = 0x04
+
+DEFAULT_FILEOPS = (FileOps.CHECK | FileOps.DELETE)
+ALL_FILEOPS = (FileOps.CHECK | FileOps.DELETE | FileOps.CLEANUP)
+
+class RefreshOptions:
+    num_slices = None
+    slice_num = None
+    slices_done = 0
+    job_name = None
+    source_loc = None
+    lock_file = None
+    lock_fd = -1
+    done_file = None
+
+class Options:
+    hvr_home = ''
+    hvr_config = ''
+    hvr_tmp = '/tmp'
+    hub = ''
+    hvr_opts = []
+    mode = ''
+    channel = ''
+    location = ''
+    trace = 0
+    database = None
+    hive_host = ''
+    hive_port = 10000
+    hive_user = ''
+    hdfs_host = ''
+    hdfs_port = 9000
+    #locgroup = ''
+    #agent_env = {}
+    #dsn = None
+    #connect_string = None
+    #connect_timeout = 0
+    #channel_export = ''
+    #hvr_repo = False
+    #url = ''
+    #resource = ''
+    #container = ''
+    #directory = ''
+    #folder = ''
+    #access_id = ''
+    #secret_key = ''
+    #region = ''
+    #adapt_add_cols = False
+    #auto_optimize = True
+    #bool_to_bool = False
+    #burst_external_loc = ''
+    #context = ''
+    #delimiter = ','
+    #downshift_name = False
+    #downshift_target = False
+    #external_loc = ''
+    #file_format = 'csv'
+    #file_pattern = []
+    #filestore_ops = DEFAULT_FILEOPS
+    #ignore_columns = []
+    #incremental_load = False
+    #insert_after_merge_dels_and_upds = False
+    #isdeleted = 'is_deleted'
+    #line_separator = ''
+    #load_burst_delay = None
+    #merge_delay = None
+    #merge_timekey_changes = False
+    #multidelete_map = {}
+    #no_isdeleted_on_target = True
+    #no_optype_on_target = True
+    #number_to_integer = False
+    #optype = 'op_type'
+    #other_files_in_loc = []
+    #parallel_count = 0
+    #partition_columns = {}
+    #process_truncate= []
+    #recreate_tables_on_refresh = False
+    #refresh_restrict = ''
+    #set_tblproperties = 'delta.autoOptimize.optimizeWrite = true, delta.autoOptimize.autoCompact = true'
+    #skip_tables= []
+    #softdelete_nokey= []
+    #softdelete_nokey_mode= 0
+    #target_is_timekey = False
+    #target_names = {}
+    #tblname_in_file_pattern = -1
+    #truncate_target_on_refresh = True
+    #unmanaged_burst = False
+    #use_wasb = False
+    #verify_ssl = True
+
+class Connections:
+    hvr6 = None
+    odbc = None
+    cursor = None
+    s3_client = None
+    s3_resource = None
+    azstore_service = None
+
+class Client:
+    
+    username: str
+    password: str
+    uri: str
+    bearer_token: str = None
+    bearer_token_valid_until: int = 0
+    verify_ssl: bool = True
+
+    def __init__(self, uri=None, username=None, password=None, verify_ssl=True):
+        self.username = username
+        self.password = password
+        self.uri = uri
+        self.verify_ssl = verify_ssl
+
+    def login(self):
+        self.login_token()
+        return None  # do not leak the token
+
+    def header_nonauth(self):
+        return {"Content-type": "application/json", "Accept": "application/json"}
+
+    def header_auth(self, bearer_token):
+        return {
+            "Content-type": "application/json",
+            "Accept": "application/json",
+            "Authorization": "bearer " + bearer_token,
+        }
+
+    def login_token(self):
+        # ToDo - use refresh token if possible
+        if self.bearer_token_valid_until < time.time():
+            try:
+                rq = requests.post(
+                    self.uri + "/auth/v1/password",
+                    data=json.dumps(
+                        {
+                            "username": self.username,
+                            "password": self.password,
+                            "refresh": "token",
+                        }
+                    ),
+                    headers=self.header_nonauth(),
+                    verify=self.verify_ssl
+                )
+                if rq.ok:
+                    self.bearer_token = rq.json()["access_token"]
+                    # Force renew 60 seconds before expiry
+                    self.bearer_token_valid_until = time.time() + (
+                        rq.json()["expires_in"] - 60
+                    )
+                    return self.bearer_token
+
+            except Exception as e:
+                raise ConnectionError(
+                    message="Cannot login: " + str(e)
+                )
+
+        else:
+            return self.bearer_token
+
+    def get(self, path, query, headers, payload, is_json):
+        headers.update(self.header_auth(self.login_token()))
+        
+        rq = requests.get(
+            self.uri + path,
+            params=query,
+            data=json.dumps(payload),
+            headers=headers,
+            verify=self.verify_ssl
+        )
+
+        if rq.ok:
+            if rq.text and is_json:
+                return rq.json()
+            elif rq.text:
+                return rq.text
+            else:
+                return None
+
+def hdfs_connect(host, port, user):
+    hdfs = fs.HadoopFileSystem(host=host, port=port, user=user)
+    return hdfs
+
+def hive_connect(host, port, user, database):
+    conn = hive.Connection(host=host, port=port, username=user, database=database)
+    return conn
+
+def process_args(argv):
+    options = Options()
+    if len(argv) < 5:
+        print("Usage: hvrhiveagent.py mode loc chn agrs")
+        sys.exit(1)
+
+    options.mode     = argv[1]
+    options.channel  = argv[2]
+    options.location = argv[3]
+    options.hvr_opts = argv[4:]
+
+    # Read HVR environment variables
+    options.hvr_home   = os.getenv('HVR_HOME', '')
+    options.hvr_config = os.getenv('HVR_CONFIG', '')
+    options.hvr_tmp    = os.getenv('HVR_TMP', '/tmp')
+    options.hub        = os.getenv('HVR_HUB', '')
+    options.database   = os.getenv('HIVE_DB', '')
+    options.hive_host  = os.getenv('HIVE_HOST', '')
+    options.hive_port  = int(os.getenv('HIVE_PORT', '10000'))
+    options.hive_user  = os.getenv('HIVE_USER', '')
+    options.hdfs_host  = os.getenv('HDFS_HOST', '')
+    options.hdfs_port  = int(os.getenv('HDFS_PORT', '9000'))
+    options.trace = int(os.getenv('HVR_HIVEAGENT_TRACE', '0'))
+    if options.trace < 0 or options.trace > 2:
+        options.trace = 0
+        LOGGER.info("Invalid HVR_HIVEAGENT_TRACE value, using 0 (no tracing)")
+    LOGGER.setLevel(LOG_LEVELS.get(options.trace, "DEBUG"))
+
+    return options
+
+def create_external_table(tbl_name, column_dict):
+    pass
+
+def create_internal_table(tbl_name, column_dict):
+    pass
+
+def get_csv_format(client):
+
+    default_separator = ","
+    default_lineterminator = "\\n"
+    default_escapechar = "\\\\"
+    default_nullstr = "\\N"
+    escaping_dict = {
+        "\\": "\\" * 2,      # backslash → two backslashes
+        "\n": "\\n",
+        "\r": "\\r",
+        "\r\n": "\\r\\n",
+        "\\N": "\\\\" * 2 + "N",
+    }
+    resp = client.get(
+        "/api/latest/hubs/{hub}/definition/channels/{channel}/actions".format(
+            hub=options.hub, channel=options.channel), 
+            {"action_type": "FileFormat"}, {}, None, True
+    )
+    
+    for action in resp:
+        print(action['params'])
+        if 'HeaderLine' in action['params'].keys():
+            tbl_props = f"'skip.header.line.count' = '{action['params']['HeaderLine']}'"
+        else:
+            tbl_props = f"'skip.header.line.count' = '0'" # If not set we assume no header line
+        if 'EscapeCharacter' in action['params'].keys():
+            escape_char = action['params']['EscapeCharacter']
+        else:
+            escape_char = default_escapechar
+        if 'FieldSeparator' in action['params'].keys():
+            field_separator = action['params']['FieldSeparator']
+        else:
+            field_separator = default_separator
+        if 'LineSeparator' in action['params'].keys():
+            line_separator = action['params']['LineSeparator']
+        else:
+            line_separator = default_lineterminator
+        if 'NullRepresentation' in action['params'].keys():
+            nullstr = action['params']['NullRepresentation']
+        else:
+            nullstr = default_nullstr
+        
+    for char in [escape_char, field_separator, line_separator, nullstr]:
+        if char in escaping_dict:
+            char = escaping_dict[char]
+    serde_props = f"'field.delim'='{field_separator}',\n 'line.delim'='{line_separator.encode('unicode_escape').decode('ascii')}',\n 'escape.delim'='{escape_char.encode('unicode_escape').decode('ascii') * 2}',\n 'serialization.null.format'='{nullstr.encode('unicode_escape').decode('ascii')}',\n 'hive.lazysimple.extended_boolean_literal'='true'"
+
+    return serde_props, tbl_props
 
 def main():
-    hdfs = fs.HadoopFileSystem(host='63.178.166.42', port=9000, user='ubuntu')
+    
+    client = Client(
+        uri="https://localhost:4341",
+        username="ldpadmin",
+        password=os.environ.get("HVR_HUB_PWD", ""),
+        verify_ssl=False
+    )
+    if options.mode == 'integ_end':
+        LOGGER.info("Integ cycle end")
+        # Tables to process this cycle
+        if os.getenv('HVR_TBL_NAMES', '') == '':
+            LOGGER.debug("No tables to process this cycle")
+            #return
+        else:
+            tbls = os.getenv('HVR_TBL_NAMES', '').split(':')
+            LOGGER.debug(f"Tables to process this cycle: {tbls}")
+        LOGGER.info("Creating burst tables")
+        # Columns for each table:
+        cols = os.getenv('HVR_COL_NAMES', '').split(':')
+        if cols != ['']:
+            if len(tbls) != len(cols):
+                LOGGER.error("Number of tables and columns do not match")
+                #return
+            tbl_dict = {}
+            for i, tbl in enumerate(tbls):
+                tbl_dict[tbl] = cols[i].split(',')
+        LOGGER.info(f"Column names: {os.getenv('HVR_COL_NAMES', '')}")
+        LOGGER.info(f"File locations: {os.getenv('HVR_FILE_LOC', '')}")
+        LOGGER.info(f"File names: {os.getenv('HVR_FILE_NAMES', '')}")
+    
+    serde_props, tbl_props = get_csv_format(client)
+    #print(f"SERDE PROPS: {serde_props}")
+    #print(f"TBL PROPS: {tbl_props}")
+    create_str = f'''CREATE EXTERNAL TABLE `default.district__x`(
+  `d_id` int, 
+  `d_w_id` int, 
+  `d_ytd` decimal(12,2), 
+  `d_tax` decimal(4,4), 
+  `d_next_o_id` decimal(38,4), 
+  `d_name` varchar(10), 
+  `d_street_1` varchar(20), 
+  `d_street_2` varchar(20), 
+  `d_city` varchar(20), 
+  `d_state` char(2), 
+  `d_zip` char(9))
+ROW FORMAT SERDE 
+  'org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe' 
+WITH SERDEPROPERTIES (
+  {serde_props})
+STORED AS TEXTFILE LOCATION 'hdfs://localhost:9000/data/hvr/postgres/hivechn/hive/district/'
+TBLPROPERTIES (
+    {tbl_props})'''
+    print(create_str)
+    #hdfs = hdfs_connect(host=options.hdfs_host, port=options.hdfs_port, user='ubuntu')
     # List directory contents
-    for info in hdfs.get_file_info(fs.FileSelector('/data/hvr')):
-        print(info.path)
+    # for info in hdfs.get_file_info(fs.FileSelector('/data/hvr')):
+    #     print(info.path)
+
+    #with hdfs.open_input_file('/data/hvr/20251014135813080-outpatient_provider.csv') as f:
+    #    head = f.read(1024).decode('utf-8')
+    #    print(repr(head))
+    # sample = head
+    # dialect = csv.Sniffer().sniff(sample)
+    # print(dialect.delimiter)
+    # print(f"{dialect.lineterminator}")
+    # print(dialect.escapechar)
+    # match = re.search(r'(\r\n|\r|\n)', head)
+    # lineterm = match.group(1) if match else None
+    # print(f"Line terminator: {repr(lineterm)}")
 
     # Read file
-    with hdfs.open_input_file('/data/hvr/20251012150526254-physician_visits.csv') as f:
-       data = f.read()
-       print(data)
+    # with hdfs.open_input_file('/data/hvr/20251012150526254-physician_visits.csv') as f:
+    #    data = f.read()
+    #    print(data)
     
-    columns = """
-        id BIGINT,
-        apc STRING,
-        provider_id BIGINT,
-        provider_name STRING,
-        provider_street_address STRING,
-        provider_city STRING,
-        provider_state STRING,
-        provider_zip_code STRING,
-        hospital_referral_region_hrr_description STRING,
-        outpatient_services BIGINT,
-        average_estimated_submitted_charges DOUBLE,
-        average_total_payments DOUBLE
-    """
+    conn = hive_connect(host=HIVE_HOST, port=10000, user="ubuntu", database=HIVE_DB)
     
-
-    conn = hive.Connection(host=HIVE_HOST, port=10000, username="ubuntu", database=HIVE_DB)
     cur  = conn.cursor()
-    print("Connected to Hive")
-    cur.execute(f"DROP TABLE IF EXISTS {TBL}")
-    print(f"Dropped table {TBL} if it existed")
-    cur.execute(f"""
-        CREATE TABLE {TBL} (
-        {columns}
-        )
-        ROW FORMAT SERDE 'org.apache.hadoop.hive.serde2.OpenCSVSerde'
-        WITH SERDEPROPERTIES (
-        "separatorChar" = ",",
-        "quoteChar"     = '"',
-        "escapeChar"    = "\\\\"
-        )
-        STORED AS TEXTFILE
-        TBLPROPERTIES ("skip.header.line.count"="1")
-    """)
-    print(f"Created table {TBL}")
-    # Moves (or copies, depending on HDFS permissions) the file into the table's storage location
-    cur.execute(f"LOAD DATA INPATH '{CSV_FILE}' INTO TABLE {TBL}")
-    print(f"Loaded data from {CSV_FILE} into table {TBL}")
+    cur.execute('''SET hive.support.concurrency=true''')
+    cur.execute('''SET hive.exec.dynamic.partition.mode=nonstrict''')
+    cur.execute('''SET hive.txn.manager=org.apache.hadoop.hive.ql.lockmgr.DbTxnManager''') # This is a must as for ACID tables
+    cur.execute('''SET hive.lazysimple.extended_boolean_literal=true''')
+    # cur.execute('''DROP TABLE IF EXISTS `default`.`district`''')
+    # print("Dropped table district if existed")
+    # cur.execute(
+    #     '''
+    #         CREATE TABLE `default`.`district` ( `d_id` int, 
+    #         `d_w_id` int, 
+    #         `d_ytd` decimal(12,2), 
+    #         `d_tax` decimal(4,4), 
+    #         `d_next_o_id` decimal(38,4), 
+    #         `d_name` varchar(40), 
+    #         `d_street_1` varchar(80), 
+    #         `d_street_2` varchar(80), 
+    #         `d_city` varchar(80), 
+    #         `d_state` char(8), 
+    #         `d_zip` char(36)) \
+    #         CLUSTERED BY (`d_id`) \
+    #         INTO 1 BUCKETS STORED AS orc TBLPROPERTIES ('transactional'='true')
+    #     ''')
     
-    cur.execute(f"SELECT COUNT(*) FROM {TBL}")
-    row_count = cur.fetchone()[0]
-    print(f"Table {TBL} has {row_count} rows")
+    cur.execute('''DROP TABLE IF EXISTS `default`.`district__x`''')
+    print("Dropped table district__x if existed")
+    cur.execute(create_str)
+    print(f"Created table district__x")
+    # cur.execute(
+    #     '''
+    #         CREATE EXTERNAL TABLE `district__x` ( 
+    #         `d_id` int, 
+    #         `d_w_id` int, 
+    #         `d_ytd` decimal(12,2), 
+    #         `d_tax` decimal(4,4), 
+    #         `d_next_o_id` decimal(38,4), 
+    #         `d_name` varchar(10), 
+    #         `d_street_1` varchar(20), 
+    #         `d_street_2` varchar(20), 
+    #         `d_city` varchar(20), 
+    #         `d_state` char(2), 
+    #         `d_zip` char(9) ) 
+    #         ROW FORMAT SERDE 'org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe' 
+    #         WITH SERDEPROPERTIES (
+    #                 "field.delim"=",",
+    #                 "line.delim"="\\n",
+    #                 "escape.delim"="\\\\",
+    #                 "serialization.null.format"="\\\\N",
+    #                 "hive.lazysimple.extended_boolean_literal"="true"
+    #                 )   
+    #         STORED AS TEXTFILE  LOCATION 'hdfs://localhost:9000/data/hvr/postgres/hivechn/hive/district/' 
+    #     ''')
+    #print(f"Created table {TBL}")
+    # # Moves (or copies, depending on HDFS permissions) the file into the table's storage location
+    # cur.execute(f"LOAD DATA INPATH '{CSV_FILE}' INTO TABLE {TBL}")
+    # print(f"Loaded data from {CSV_FILE} into table {TBL}")
+    #cur.execute(f"SELECT COUNT(*) FROM {TBL}")
+    #row_count = cur.fetchone()[0]
+    #print(f"Table {TBL} has {row_count} rows")
     cur.close()
     conn.close()
 
 
-
 if __name__ == "__main__":
+    options = process_args(sys.argv)
+    options.hub = 'hvrhub'
+    options.channel = 'ora19_hdfs'
+
     main()
+    
+    '''
+    # req = requests.post(
+    #     client.uri + "/auth/v1/password",
+    #     data=json.dumps(
+    #         {
+    #             "username": client.username,
+    #             "password": client.password,
+    #             "refresh": "token",
+    #         }
+    #     ),
+    #     headers=client.header_nonauth(),
+    #     verify=client.verify_ssl
+    # )
+    # print(req.status_code)
+    # print(req.text)
+    # print(req.headers)
+    # print(req.json())
+    
+    # resp = client.get('/api/v6.2.5.9/hubs/hvrhub/definition/channels/psq_hdfs/tables',{'fetch':'cols'}, {}, None, True)
+    # print(resp)
+    #"/api/latest/hubs/{hub}/definition/channels/{channel}/tables/{table}".format(
+    #     hub=options.hub, channel=options.channel, table=tablename), {'fetch':'cols'}, {}, None, True
+    #print(options.mode, options.location, options.channel, options.hvr_opts, options.trace)
+    '''
+# Notes:
+'''
+1. Parse runtime arguments ➜ derive list of tables to process this cycle.
+  • Validate the list is non-empty and contains fully-qualified names (schema.tbl) to avoid collisions.
+2. Fetch current metadata for each table from the HVR catalogs (hvr_column, hvr_table) or another trusted repository.
+  • Capture datatype, nullable flag, replication key, and (if target is distributed) the distribution key – you’ll need all of them when you (re)create burst.
+3. Derive the burst‐table name (table*b) and check existence in the target DB. HVR always uses the suffix “*b” for staging tables [Objects-inside-DB-locations].
+4. If the burst does not exist:
+  • CREATE it with the exact column list, data types, replication key, and the same distribution key as the base table. Omitting the distribution key is the #1 cause of mis-aligned merges in clustered targets [Keys-concepts].
+5. If the burst exists:
+  • Compare column list and keys (PK/RK & distribution).
+  • If any drift is detected, DROP + CREATE the burst (HVR’s Integrate job does this automatically when /Recreate context is enabled, your plugin must emulate that).
+6. Grant or validate DML privileges on the burst table for the integrating user. Several targets (Redshift, Teradata) require extra CREATE MACRO or BULK INSERT grants before the load starts.
+7. Copy or move source files from the integrate directory into a staging area that is visible to the target database bulk-loader (S3 bucket for Redshift, BQ GCS-temp, etc.).
+  • Do a quick schema check on the files (header row, field count) before the load to fail fast.
+8. Bulk-load those files into the burst table.
+  • For very large loads split by size so you stay below single-file limits (e.g., 6 GB for Snowflake COPY).
+  • Commit frequency is usually “TABLE” or “CYCLE” to match Integrate /BurstCommitFrequency.
+9. SET-WISE MERGE (UPSERT) from burst into the base table.
+  • Wrap in a transaction; include UPDATE + INSERT path.
+  • Catch affected-row count mismatches (F_JT1478 etc.) and log them.
+10. TRUNCATE the burst table. Do not DROP it unless you recreated DDL earlier; keeping it avoids lock-manager churn on the next cycle.
+11. If you recreated base tables (AdaptDDL scenario) run ANALYZE / OPTIMIZE so the next queries use fresh stats.
+12. House-keeping:
+  • Optionally purge or archive processed files.
+  • Write audit row: table, rows-loaded, rows-merged, duration, warnings.
+  • Emit metric so the hub’s statistics dashboard stays green.
+Common pitfalls this list prevents
+• Mis-matched distribution keys – updates inside MERGE hit the wrong slice and crawl or fail.
+• Forgotten grants – bulk loader throws “permission denied” half way through.
+• Lock escalation when you DROP burst every cycle.
+• Row-count drift not caught (F_JT1478) because you didn’t compare affected-rows.
+• Schema drift that silently breaks the next cycle.
+
+Notes:
+- password management - first .env file
+- F_JV050E: Java installation error
+- F_JG3593: ClassNotFoundException HADOOP
+- F_JG0B09: Error writing to DB staging
+'''

@@ -320,8 +320,8 @@ def get_csv_format(client):
 
     default_separator = ","
     default_lineterminator = "\\n"
-    default_escapechar = "\\\\"
-    default_nullstr = "\\N"
+    default_escapechar = "\\" * 2
+    default_nullstr = "\\" * 2 + "N"
     escaping_dict = {
         "\\": "\\" * 2,      # backslash → two backslashes
         "\n": "\\n",
@@ -342,26 +342,29 @@ def get_csv_format(client):
         else:
             tbl_props = f"'skip.header.line.count' = '0'" # If not set we assume no header line
         if 'EscapeCharacter' in action['params'].keys():
-            escape_char = action['params']['EscapeCharacter']
+            escape_char = action['params']['EscapeCharacter'].encode('unicode_escape').decode('ascii')
+            if escape_char in escaping_dict:
+                escape_char = escaping_dict[escape_char].encode('unicode_escape').decode('ascii')
         else:
-            escape_char = default_escapechar
+            escape_char = default_escapechar.encode('unicode_escape').decode('ascii')
         if 'FieldSeparator' in action['params'].keys():
-            field_separator = action['params']['FieldSeparator']
+            field_separator = action['params']['FieldSeparator'].encode('unicode_escape').decode('ascii')
         else:
-            field_separator = default_separator
+            field_separator = default_separator.encode('unicode_escape').decode('ascii')
         if 'LineSeparator' in action['params'].keys():
-            line_separator = action['params']['LineSeparator']
+            line_separator = action['params']['LineSeparator'].encode('unicode_escape').decode('ascii')
+            if line_separator in escaping_dict:
+                line_separator = escaping_dict[line_separator].encode('unicode_escape').decode('ascii')
         else:
-            line_separator = default_lineterminator
+            line_separator = default_lineterminator.encode('unicode_escape').decode('ascii')
         if 'NullRepresentation' in action['params'].keys():
-            nullstr = action['params']['NullRepresentation']
+            nullstr = action['params']['NullRepresentation'].encode('unicode_escape').decode('ascii')
+            if nullstr in escaping_dict:
+                nullstr = escaping_dict[nullstr].encode('unicode_escape').decode('ascii')
         else:
             nullstr = default_nullstr
-        
-    for char in [escape_char, field_separator, line_separator, nullstr]:
-        if char in escaping_dict:
-            char = escaping_dict[char]
-    serde_props = f"'field.delim'='{field_separator}',\n 'line.delim'='{line_separator.encode('unicode_escape').decode('ascii')}',\n 'escape.delim'='{escape_char.encode('unicode_escape').decode('ascii') * 2}',\n 'serialization.null.format'='{nullstr.encode('unicode_escape').decode('ascii')}',\n 'hive.lazysimple.extended_boolean_literal'='true'"
+
+    serde_props = f"'field.delim'='{field_separator}',\n 'line.delim'='{line_separator}',\n 'escape.delim'='{escape_char}',\n 'serialization.null.format'='{nullstr}',\n 'hive.lazysimple.extended_boolean_literal'='true'"
 
     return serde_props, tbl_props
 
@@ -504,7 +507,6 @@ TBLPROPERTIES (
     #print(f"Table {TBL} has {row_count} rows")
     cur.close()
     conn.close()
-
 
 if __name__ == "__main__":
     options = process_args(sys.argv)

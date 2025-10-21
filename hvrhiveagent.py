@@ -24,6 +24,11 @@
 #           1 - Warnings are logged in addition to level 0
 #           2 - Detailed debug level tracing
 #
+#     HVR_HIVEAGENT_STAGINGHVR
+#        HVR staging area in HDFS. E.g. hdfs://hostname:port/path
+#
+#     HVR_HIVEAGENT_STAGINGDB
+#        HVR staging area in HDFS that the database can reach. E.g. hdfs://hostname:port/path
 # CHANGE_LOG
 #     99/99/2025 FK: Initial release
 #
@@ -84,8 +89,6 @@ LOGGER.setLevel(logging.INFO)
 HIVE_HOST = os.environ.get("HIVE_HOST", '')
 HIVE_DB   = os.environ.get("HIVE_DB", '')
 HIVE_USER = os.environ.get("HIVE_USER", '')
-CSV_FILE  = "hdfs:///data/hvr/20251013115938391-outpatient_provider.csv"
-TBL       = "patient_profile"
 #############################
 
 VERSION = "0.1"
@@ -126,6 +129,8 @@ class Options:
     hive_user = ''
     hdfs_host = ''
     hdfs_port = 9000
+    staging_hvr = ''
+    staging_db = ''
     #locgroup = ''
     #agent_env = {}
     #dsn = None
@@ -303,6 +308,8 @@ def process_args(argv):
     options.hdfs_host  = os.getenv('HDFS_HOST', '')
     options.hdfs_port  = int(os.getenv('HDFS_PORT', '9000'))
     options.trace = int(os.getenv('HVR_HIVEAGENT_TRACE', '0'))
+    options.staging_hvr = os.getenv('HVR_HIVEAGENT_STAGINGHVR', '')
+    options.staging_db  = os.getenv('HVR_HIVEAGENT_STAGINGDB', '')
     if options.trace < 0 or options.trace > 2:
         options.trace = 0
         LOGGER.info("Invalid HVR_HIVEAGENT_TRACE value, using 0 (no tracing)")
@@ -310,8 +317,15 @@ def process_args(argv):
 
     return options
 
-def create_external_table(tbl_name, column_dict):
-    pass
+def create_external_table(tbl_name, column_dict, client):
+    ext_tbl_name = tbl_name + "__x"
+    crt_stmt = f"CREATE EXTERNAL TABLE {ext_tbl_name} (\n"
+    for key, val in column_dict.items():
+        crt_stmt += f"`{key}` {val}, \n"
+    crt_stmt = crt_stmt.rstrip(", \n") + ")\nROW FORMAT SERDE \n 'org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe'\nWITH SERDEPROPERTIES ("
+    serde_props, tbl_props = get_csv_format(client)
+    crt_stmt += f"\n  {serde_props})\nSTORED AS TEXTFILE LOCATION '{options.staging_hvr}/{tbl_name}/'\nTBLPROPERTIES (\n    {tbl_props})"
+    return crt_stmt
 
 def create_internal_table(tbl_name, column_dict):
     pass
@@ -336,7 +350,6 @@ def get_csv_format(client):
     )
     
     for action in resp:
-        print(action['params'])
         if 'HeaderLine' in action['params'].keys():
             tbl_props = f"'skip.header.line.count' = '{action['params']['HeaderLine']}'"
         else:
@@ -367,6 +380,19 @@ def get_csv_format(client):
     serde_props = f"'field.delim'='{field_separator}',\n 'line.delim'='{line_separator}',\n 'escape.delim'='{escape_char}',\n 'serialization.null.format'='{nullstr}',\n 'hive.lazysimple.extended_boolean_literal'='true'"
 
     return serde_props, tbl_props
+
+def generate_column_dict(tbl_name, client):
+    # To be validated - AI generated
+    column_dict = {}
+    resp = client.get(
+        "/api/latest/hubs/{hub}/definition/channels/{channel}/tables/{table}".format(
+            hub=options.hub, channel=options.channel, table=tbl_name), 
+            {'fetch':'cols'}, {}, None, True
+    )
+    for col in resp['columns']:
+        column_dict[col['name']] = col['datatype']
+    # HVR to Hive datatype mapping to be added
+    return column_dict
 
 def main():
     
@@ -399,29 +425,9 @@ def main():
         LOGGER.info(f"File locations: {os.getenv('HVR_FILE_LOC', '')}")
         LOGGER.info(f"File names: {os.getenv('HVR_FILE_NAMES', '')}")
     
-    serde_props, tbl_props = get_csv_format(client)
-    #print(f"SERDE PROPS: {serde_props}")
-    #print(f"TBL PROPS: {tbl_props}")
-    create_str = f'''CREATE EXTERNAL TABLE `default.district__x`(
-  `d_id` int, 
-  `d_w_id` int, 
-  `d_ytd` decimal(12,2), 
-  `d_tax` decimal(4,4), 
-  `d_next_o_id` decimal(38,4), 
-  `d_name` varchar(10), 
-  `d_street_1` varchar(20), 
-  `d_street_2` varchar(20), 
-  `d_city` varchar(20), 
-  `d_state` char(2), 
-  `d_zip` char(9))
-ROW FORMAT SERDE 
-  'org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe' 
-WITH SERDEPROPERTIES (
-  {serde_props})
-STORED AS TEXTFILE LOCATION 'hdfs://localhost:9000/data/hvr/postgres/hivechn/hive/district/'
-TBLPROPERTIES (
-    {tbl_props})'''
-    print(create_str)
+    # serde_props, tbl_props = get_csv_format(client)
+    print(create_external_table('district', {'d_id': 'int'}, client))
+    
     #hdfs = hdfs_connect(host=options.hdfs_host, port=options.hdfs_port, user='ubuntu')
     # List directory contents
     # for info in hdfs.get_file_info(fs.FileSelector('/data/hvr')):
@@ -447,9 +453,10 @@ TBLPROPERTIES (
     conn = hive_connect(host=HIVE_HOST, port=10000, user="ubuntu", database=HIVE_DB)
     
     cur  = conn.cursor()
+    # These set of statements are ran by HVR 5 as well when creating ACID tables
     cur.execute('''SET hive.support.concurrency=true''')
     cur.execute('''SET hive.exec.dynamic.partition.mode=nonstrict''')
-    cur.execute('''SET hive.txn.manager=org.apache.hadoop.hive.ql.lockmgr.DbTxnManager''') # This is a must as for ACID tables
+    cur.execute('''SET hive.txn.manager=org.apache.hadoop.hive.ql.lockmgr.DbTxnManager''')
     cur.execute('''SET hive.lazysimple.extended_boolean_literal=true''')
     # cur.execute('''DROP TABLE IF EXISTS `default`.`district`''')
     # print("Dropped table district if existed")
@@ -470,10 +477,10 @@ TBLPROPERTIES (
     #         INTO 1 BUCKETS STORED AS orc TBLPROPERTIES ('transactional'='true')
     #     ''')
     
-    cur.execute('''DROP TABLE IF EXISTS `default`.`district__x`''')
-    print("Dropped table district__x if existed")
-    cur.execute(create_str)
-    print(f"Created table district__x")
+    # cur.execute('''DROP TABLE IF EXISTS `default`.`district__x`''')
+    # print("Dropped table district__x if existed")
+    # cur.execute(create_str)
+    # print(f"Created table district__x")
     # cur.execute(
     #     '''
     #         CREATE EXTERNAL TABLE `district__x` ( 

@@ -382,17 +382,52 @@ def get_csv_format(client):
     return serde_props, tbl_props
 
 def generate_column_dict(tbl_name, client):
-    # To be validated - AI generated
+    
     column_dict = {}
     resp = client.get(
-        "/api/latest/hubs/{hub}/definition/channels/{channel}/tables/{table}".format(
+        "/api/latest/hubs/{hub}/definition/channels/{channel}/tables/{table}/cols".format(
             hub=options.hub, channel=options.channel, table=tbl_name), 
-            {'fetch':'cols'}, {}, None, True
+            {}, {}, None, True
     )
-    for col in resp['columns']:
-        column_dict[col['name']] = col['datatype']
-    # HVR to Hive datatype mapping to be added
+    for col in resp:
+        column_dict[col] = convert_datatypes(resp[col]['datatype'], resp[col]['attributes'])
+    
     return column_dict
+
+def convert_datatypes(dtype, attrs):
+    if dtype == 'number':
+        precision = attrs.get('precision', None)
+        scale = attrs.get('scale', None)
+        if scale and precision:
+            return f"decimal({precision},{scale})"
+        elif precision:
+            if precision <= 9:
+                return "int"
+            elif precision <= 18:
+                return "bigint"
+            else:
+                return f"decimal({precision},0)"
+        else:
+            return "double"
+    elif dtype == 'varchar2':
+        bytelen = attrs.get('bytelen', 255)
+        charlen = attrs.get('charlen', None)
+        length = charlen if charlen else bytelen
+        if length:
+            return f"varchar({length})"
+        else:
+            return "varchar(255)"
+    elif dtype.startswith('char'):
+        bytelen = attrs.get('bytelen', 10)
+        charlen = attrs.get('charlen', None)
+        length = charlen if charlen else bytelen
+        if length:
+            if length > 1000:
+                return f"varchar({length})"
+            else:
+                return f"char({length})"
+        else:
+            return "char(10)"
 
 def main():
     
@@ -426,8 +461,10 @@ def main():
         LOGGER.info(f"File names: {os.getenv('HVR_FILE_NAMES', '')}")
     
     # serde_props, tbl_props = get_csv_format(client)
-    print(create_external_table('district', {'d_id': 'int'}, client))
+    # print(create_external_table('district', {'d_id': 'int'}, client))
     
+    print(generate_column_dict('district', client))
+
     #hdfs = hdfs_connect(host=options.hdfs_host, port=options.hdfs_port, user='ubuntu')
     # List directory contents
     # for info in hdfs.get_file_info(fs.FileSelector('/data/hvr')):

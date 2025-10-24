@@ -24,9 +24,6 @@
 #           1 - Warnings are logged in addition to level 0
 #           2 - Detailed debug level tracing
 #
-#     HVR_HIVEAGENT_STAGINGHVR
-#        HVR staging area in HDFS. E.g. hdfs://hostname:port/path
-#
 #     HVR_HIVEAGENT_STAGINGDB
 #        HVR staging area in HDFS that the database can reach. E.g. hdfs://hostname:port/path
 # CHANGE_LOG
@@ -324,8 +321,8 @@ def create_external_table(tbl_name, column_dict, client):
         crt_stmt += f"`{key}` {val}, \n"
     crt_stmt = crt_stmt.rstrip(", \n") + ")\nROW FORMAT SERDE \n 'org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe'\nWITH SERDEPROPERTIES ("
     serde_props, tbl_props = get_csv_format(client)
-    crt_stmt += f"\n  {serde_props})\nSTORED AS TEXTFILE LOCATION '{options.staging_hvr}/{tbl_name}/'\nTBLPROPERTIES (\n    {tbl_props})"
-    return crt_stmt
+    crt_stmt += f"\n  {serde_props})\nSTORED AS TEXTFILE LOCATION '{options.staging_db}/{tbl_name}/'\nTBLPROPERTIES (\n    {tbl_props})"
+    return ext_tbl_name,crt_stmt
 
 def create_internal_table(tbl_name, column_dict):
     pass
@@ -381,7 +378,7 @@ def get_csv_format(client):
 
     return serde_props, tbl_props
 
-def generate_column_dict(tbl_name, client):
+def generate_column_dict(tbl_name, type, client):
     
     column_dict = {}
     resp = client.get(
@@ -390,8 +387,14 @@ def generate_column_dict(tbl_name, client):
             {}, {}, None, True
     )
     for col in resp:
-        column_dict[col] = convert_datatypes(resp[col]['datatype'], resp[col]['attributes'])
-    
+        column_dict[col] = convert_datatypes(resp[col]['data_type'], resp[col]['attributes'])
+        if type != 'external':
+            if not resp[col]['attributes']['nullable']:
+                column_dict[col] += " NOT NULL"
+    column_dict['hvr_change_time'] = "timestamp"
+    column_dict['hvr_change_op'] = "int"
+    column_dict['hvr_change_sequence'] = "varchar(45)"
+
     return column_dict
 
 def convert_datatypes(dtype, attrs):
@@ -428,6 +431,8 @@ def convert_datatypes(dtype, attrs):
                 return f"char({length})"
         else:
             return "char(10)"
+    elif dtype.startswith('date'):
+        return "timestamp"
 
 def main():
     
@@ -437,6 +442,39 @@ def main():
         password=os.environ.get("HVR_HUB_PWD", ""),
         verify_ssl=False
     )
+    conn = hive_connect(host=HIVE_HOST, port=10000, user=HIVE_USER, database=HIVE_DB)
+    LOGGER.debug(f"Connected to Hive at {HIVE_HOST}:{10000}, database: {HIVE_DB} as user: {HIVE_USER}")
+    cur  = conn.cursor()
+    if options.mode == 'refr_write_end':
+        LOGGER.info("Refresh into HDFS successful.")
+        if os.getenv('HVR_TBL_NAMES', '') == '':
+            LOGGER.debug("No tables to process this cycle")
+            #return
+        else:
+            tbls = os.getenv('HVR_TBL_NAMES', '').split(':')
+            LOGGER.info(f"Tables to process: {tbls}")
+            LOGGER.debug(f"Column names: {os.getenv('HVR_COL_NAMES', '')}")
+            cols = os.getenv('HVR_COL_NAMES', '').split(':')
+            if os.getenv('HVR_FILE_LOC', '') != '':
+                options.staging_hvr = os.getenv('HVR_FILE_LOC', '')
+                LOGGER.debug(f"Staging HVR location set to: {options.staging_hvr}")
+            LOGGER.debug(f"File names: {os.getenv('HVR_FILE_NAMES', '')}")
+            files = os.getenv('HVR_FILE_NAMES', '').split(':')
+            for tbl in tbls:
+                LOGGER.info(f"Processing table: {tbl}")
+                column_dict = generate_column_dict(tbl, 'external', client)
+                if len(cols[tbls.index(tbl)].split(',')) != len(column_dict.keys()):
+                    LOGGER.error(f"Number of columns for table {tbl} do not match the repository definition")
+                    raise ValueError("Column count mismatch")
+                ext_tbl_nm, create_stmt = create_external_table(tbl, column_dict, client)
+                LOGGER.info(f"Dropping external table {ext_tbl_nm} if exists")
+                cur.execute(f'''DROP TABLE IF EXISTS `default`.`{ext_tbl_nm}`''')
+                LOGGER.debug(f"Dropped table {ext_tbl_nm}")
+                LOGGER.info(f"Creating external table for {tbl}")
+                LOGGER.debug(f"Create statement:\n{create_stmt}")
+                cur.execute(create_stmt)
+                LOGGER.info(f"Created external table {ext_tbl_nm}")
+    
     if options.mode == 'integ_end':
         LOGGER.info("Integ cycle end")
         # Tables to process this cycle
@@ -460,11 +498,9 @@ def main():
         LOGGER.info(f"File locations: {os.getenv('HVR_FILE_LOC', '')}")
         LOGGER.info(f"File names: {os.getenv('HVR_FILE_NAMES', '')}")
     
-    # serde_props, tbl_props = get_csv_format(client)
-    # print(create_external_table('district', {'d_id': 'int'}, client))
+    cur.close()
+    conn.close()
     
-    print(generate_column_dict('district', client))
-
     #hdfs = hdfs_connect(host=options.hdfs_host, port=options.hdfs_port, user='ubuntu')
     # List directory contents
     # for info in hdfs.get_file_info(fs.FileSelector('/data/hvr')):
@@ -487,14 +523,11 @@ def main():
     #    data = f.read()
     #    print(data)
     
-    conn = hive_connect(host=HIVE_HOST, port=10000, user="ubuntu", database=HIVE_DB)
-    
-    cur  = conn.cursor()
     # These set of statements are ran by HVR 5 as well when creating ACID tables
-    cur.execute('''SET hive.support.concurrency=true''')
-    cur.execute('''SET hive.exec.dynamic.partition.mode=nonstrict''')
-    cur.execute('''SET hive.txn.manager=org.apache.hadoop.hive.ql.lockmgr.DbTxnManager''')
-    cur.execute('''SET hive.lazysimple.extended_boolean_literal=true''')
+    # cur.execute('''SET hive.support.concurrency=true''')
+    # cur.execute('''SET hive.exec.dynamic.partition.mode=nonstrict''')
+    # cur.execute('''SET hive.txn.manager=org.apache.hadoop.hive.ql.lockmgr.DbTxnManager''')
+    # cur.execute('''SET hive.lazysimple.extended_boolean_literal=true''')
     # cur.execute('''DROP TABLE IF EXISTS `default`.`district`''')
     # print("Dropped table district if existed")
     # cur.execute(
@@ -549,8 +582,8 @@ def main():
     #cur.execute(f"SELECT COUNT(*) FROM {TBL}")
     #row_count = cur.fetchone()[0]
     #print(f"Table {TBL} has {row_count} rows")
-    cur.close()
-    conn.close()
+    #cur.close()
+    #conn.close()
 
 if __name__ == "__main__":
     options = process_args(sys.argv)

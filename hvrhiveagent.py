@@ -26,6 +26,11 @@
 #
 #     HVR_HIVEAGENT_STAGINGDB
 #        HVR staging area in HDFS that the database can reach. E.g. hdfs://hostname:port/path
+#
+#     HVR_HIVEAGENT_DISTKEYS
+#         Key-pair values of distribution keys for each table. Tables are separated by ';', keys by ','
+#         E.g.: tbl2:key1,key2;tbl2:key1,key2,key3
+#
 # CHANGE_LOG
 #     99/99/2025 FK: Initial release
 #
@@ -128,6 +133,7 @@ class Options:
     hdfs_port = 9000
     staging_hvr = ''
     staging_db = ''
+    distribution_keys = ''
     #locgroup = ''
     #agent_env = {}
     #dsn = None
@@ -307,6 +313,7 @@ def process_args(argv):
     options.trace = int(os.getenv('HVR_HIVEAGENT_TRACE', '0'))
     options.staging_hvr = os.getenv('HVR_HIVEAGENT_STAGINGHVR', '')
     options.staging_db  = os.getenv('HVR_HIVEAGENT_STAGINGDB', '')
+    options.distribution_keys = os.getenv('HVR_HIVEAGENT_DISTKEYS', '')
     if options.trace < 0 or options.trace > 2:
         options.trace = 0
         LOGGER.info("Invalid HVR_HIVEAGENT_TRACE value, using 0 (no tracing)")
@@ -314,18 +321,49 @@ def process_args(argv):
 
     return options
 
-def create_external_table(tbl_name, column_dict, client):
-    ext_tbl_name = tbl_name + "__x"
+def create_external_table(tbl_name: str, client: Client, burst: bool = False) -> str:
+    if burst:
+        ext_tbl_name = tbl_name + "__bx"
+    else:
+        ext_tbl_name = tbl_name + "__x"
     crt_stmt = f"CREATE EXTERNAL TABLE {ext_tbl_name} (\n"
-    for key, val in column_dict.items():
+    ext_column_dict = generate_column_dict(tbl_name, 'external', client)
+    for key, val in ext_column_dict.items():
         crt_stmt += f"`{key}` {val}, \n"
     crt_stmt = crt_stmt.rstrip(", \n") + ")\nROW FORMAT SERDE \n 'org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe'\nWITH SERDEPROPERTIES ("
     serde_props, tbl_props = get_csv_format(client)
     crt_stmt += f"\n  {serde_props})\nSTORED AS TEXTFILE LOCATION '{options.staging_db}/{tbl_name}/'\nTBLPROPERTIES (\n    {tbl_props})"
-    return ext_tbl_name,crt_stmt
+    return ext_column_dict, ext_tbl_name, crt_stmt
 
-def create_internal_table(tbl_name, column_dict):
-    pass
+def create_internal_table(tbl_name: str, client: Client, burst: bool = False) -> str:
+    if burst:
+        int_tbl_name = tbl_name + "__b"
+    else:
+        int_tbl_name = tbl_name
+    crt_stmt = f"CREATE TABLE {int_tbl_name} (\n"
+    int_column_dict = generate_column_dict(tbl_name, 'internal', client)
+    for key, val in int_column_dict.items():
+        crt_stmt += f"`{key}` {val}, \n"
+    if options.distribution_keys != '':
+        dist_keys = ''
+        dist_key_list = options.distribution_keys.split(';')
+        for tbl_keys in dist_key_list:
+            tbl, keys = tbl_keys.split(':')
+            if tbl == tbl_name:
+                dist_keys = keys.split(',')
+        if dist_keys != []:
+            crt_stmt = crt_stmt.rstrip(", \n") + f")\nCLUSTERED BY ("
+            for key in dist_keys:
+                crt_stmt += f"`{key}`, "
+            crt_stmt = crt_stmt.rstrip(", ") + ")\n"
+        else:
+            LOGGER.warning(f"No distribution keys found for table {tbl_name}, clustering by first column")
+            first_key = list(int_column_dict.keys())[0]
+            crt_stmt = crt_stmt.rstrip(", \n") + f")\nCLUSTERED BY (`{first_key}`)\n"
+    #TODO: make number of buckets configurable
+    crt_stmt += f"INTO 4 BUCKETS "
+    crt_stmt = crt_stmt + f"STORED AS ORC TBLPROPERTIES ('transactional'='true')"
+    return int_column_dict, int_tbl_name, crt_stmt
 
 def get_csv_format(client):
 
@@ -378,7 +416,7 @@ def get_csv_format(client):
 
     return serde_props, tbl_props
 
-def generate_column_dict(tbl_name, type, client):
+def generate_column_dict(tbl_name: str, type: str, client: Client, burst: bool = False) -> dict:
     
     column_dict = {}
     resp = client.get(
@@ -391,9 +429,13 @@ def generate_column_dict(tbl_name, type, client):
         if type != 'external':
             if not resp[col]['attributes']['nullable']:
                 column_dict[col] += " NOT NULL"
-    column_dict['hvr_change_time'] = "timestamp"
-    column_dict['hvr_change_op'] = "int"
-    column_dict['hvr_change_sequence'] = "varchar(45)"
+
+    if not burst and type == 'internal':
+        pass
+    else:
+        column_dict['hvr_change_time'] = "timestamp"
+        column_dict['hvr_change_op'] = "int"
+        column_dict['hvr_change_sequence'] = "varchar(45)"
 
     return column_dict
 
@@ -462,19 +504,26 @@ def main():
             files = os.getenv('HVR_FILE_NAMES', '').split(':')
             for tbl in tbls:
                 LOGGER.info(f"Processing table: {tbl}")
-                column_dict = generate_column_dict(tbl, 'external', client)
-                if len(cols[tbls.index(tbl)].split(',')) != len(column_dict.keys()):
+                column_dict_ext, ext_tbl_nm, create_stmt_ext = create_external_table(tbl, client)
+                if len(cols[tbls.index(tbl)].split(',')) != len(column_dict_ext.keys()):
                     LOGGER.error(f"Number of columns for table {tbl} do not match the repository definition")
                     raise ValueError("Column count mismatch")
-                ext_tbl_nm, create_stmt = create_external_table(tbl, column_dict, client)
                 LOGGER.info(f"Dropping external table {ext_tbl_nm} if exists")
-                cur.execute(f'''DROP TABLE IF EXISTS `default`.`{ext_tbl_nm}`''')
+                cur.execute(f'''DROP TABLE IF EXISTS `{options.database}`.`{ext_tbl_nm}`''')
                 LOGGER.debug(f"Dropped table {ext_tbl_nm}")
                 LOGGER.info(f"Creating external table for {tbl}")
-                LOGGER.debug(f"Create statement:\n{create_stmt}")
-                cur.execute(create_stmt)
+                LOGGER.debug(f"Create statement:\n{create_stmt_ext}")
+                cur.execute(create_stmt_ext)
                 LOGGER.info(f"Created external table {ext_tbl_nm}")
-    
+                _, int_tbl_nm, create_stmt_int = create_internal_table(tbl, client)
+                LOGGER.info(f"Dropping internal table {int_tbl_nm} if exists")
+                cur.execute(f'''DROP TABLE IF EXISTS `{options.database}`.`{int_tbl_nm}`''')
+                LOGGER.debug(f"Dropped table {int_tbl_nm}")
+                LOGGER.info(f"Creating internal table for {tbl}")
+                LOGGER.debug(f"Create statement:\n{create_stmt_int}")
+                cur.execute(create_stmt_int)
+                LOGGER.info(f"Created internal table {int_tbl_nm}")
+
     if options.mode == 'integ_end':
         LOGGER.info("Integ cycle end")
         # Tables to process this cycle

@@ -68,7 +68,10 @@ import time
 import json
 import csv
 import re
+import posixpath
+from urllib import parse
 from dotenv import load_dotenv
+from typing import Dict, Tuple
 
 load_dotenv()
 #############################
@@ -134,6 +137,7 @@ class Options:
     staging_hvr = ''
     staging_db = ''
     distribution_keys = ''
+    files = ''
     #locgroup = ''
     #agent_env = {}
     #dsn = None
@@ -290,8 +294,8 @@ def hive_connect(host, port, user, database):
 
 def process_args(argv):
     options = Options()
-    if len(argv) < 5:
-        print("Usage: hvrhiveagent.py mode loc chn agrs")
+    if len(argv) < 4:
+        print("Usage: hvrhiveagent.py mode loc chn [agrs]")
         sys.exit(1)
 
     options.mode     = argv[1]
@@ -304,6 +308,7 @@ def process_args(argv):
     options.hvr_config = os.getenv('HVR_CONFIG', '')
     options.hvr_tmp    = os.getenv('HVR_TMP', '/tmp')
     options.hub        = os.getenv('HVR_HUB', '')
+    options.files      = os.getenv('HVR_FILE_NAMES', '').split(':')
     options.database   = os.getenv('HIVE_DB', '')
     options.hive_host  = os.getenv('HIVE_HOST', '')
     options.hive_port  = int(os.getenv('HIVE_PORT', '10000'))
@@ -321,49 +326,55 @@ def process_args(argv):
 
     return options
 
-def create_external_table(tbl_name: str, client: Client, burst: bool = False) -> str:
-    if burst:
-        ext_tbl_name = tbl_name + "__bx"
+def create_table(tbl: str, client: Client, burst: bool = False, internal: bool = False) -> Tuple[Dict[str, str], str, str]:
+    if not internal and not burst:
+        suffix = "__x"
+    elif internal and not burst:
+        suffix = ""
+    elif not internal and burst:
+        suffix = "__bx"
+    elif internal and burst:
+        suffix = "__b"
+    tbl_name = f"{tbl}{suffix}"
+    crt_start = "EXTERNAL " if not internal else ""
+    crt_stmt = f"CREATE {crt_start}TABLE {tbl_name} (\n"
+    if not internal:
+        col_dict = generate_column_dict(tbl, 'external', client, burst)
+        crt_end = ")\nROW FORMAT SERDE \n 'org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe'\nWITH SERDEPROPERTIES ("
+        serde_props, tbl_props = get_csv_format(client)
+        crt_end += f"\n  {serde_props})\nSTORED AS TEXTFILE LOCATION '{options.staging_db}/{tbl}/'\nTBLPROPERTIES (\n    {tbl_props})"
     else:
-        ext_tbl_name = tbl_name + "__x"
-    crt_stmt = f"CREATE EXTERNAL TABLE {ext_tbl_name} (\n"
-    ext_column_dict = generate_column_dict(tbl_name, 'external', client)
-    for key, val in ext_column_dict.items():
+        col_dict = generate_column_dict(tbl, 'internal', client, burst)
+        if options.distribution_keys != '':
+            dist_keys = ''
+            dist_key_list = options.distribution_keys.split(';')
+            for tbl_keys in dist_key_list:
+                d_tbl, keys = tbl_keys.split(':')
+                if d_tbl == tbl:
+                    dist_keys = keys.split(',')
+            if dist_keys != '':
+                crt_end = f")\nCLUSTERED BY ("
+                for key in dist_keys:
+                    crt_end += f"`{key}`, "
+                crt_end = crt_end.rstrip(", ") + ")\n"
+            else:
+                LOGGER.warning(f"No distribution keys found for table {tbl}, clustering by first column")
+                first_key = list(col_dict.keys())[0]
+                crt_end = f")\nCLUSTERED BY (`{first_key}`)\n"
+        #TODO: make number of buckets configurable - using 1 as that is the default in HVR5 as well
+        crt_end += f"INTO 1 BUCKETS STORED AS ORC TBLPROPERTIES ('transactional'='true')"
+    for key, val in col_dict.items():
         crt_stmt += f"`{key}` {val}, \n"
-    crt_stmt = crt_stmt.rstrip(", \n") + ")\nROW FORMAT SERDE \n 'org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe'\nWITH SERDEPROPERTIES ("
-    serde_props, tbl_props = get_csv_format(client)
-    crt_stmt += f"\n  {serde_props})\nSTORED AS TEXTFILE LOCATION '{options.staging_db}/{tbl_name}/'\nTBLPROPERTIES (\n    {tbl_props})"
-    return ext_column_dict, ext_tbl_name, crt_stmt
+    crt_stmt = crt_stmt.rstrip(", \n") + crt_end
 
-def create_internal_table(tbl_name: str, client: Client, burst: bool = False) -> str:
-    if burst:
-        int_tbl_name = tbl_name + "__b"
-    else:
-        int_tbl_name = tbl_name
-    crt_stmt = f"CREATE TABLE {int_tbl_name} (\n"
-    int_column_dict = generate_column_dict(tbl_name, 'internal', client)
-    for key, val in int_column_dict.items():
-        crt_stmt += f"`{key}` {val}, \n"
-    if options.distribution_keys != '':
-        dist_keys = ''
-        dist_key_list = options.distribution_keys.split(';')
-        for tbl_keys in dist_key_list:
-            tbl, keys = tbl_keys.split(':')
-            if tbl == tbl_name:
-                dist_keys = keys.split(',')
-        if dist_keys != []:
-            crt_stmt = crt_stmt.rstrip(", \n") + f")\nCLUSTERED BY ("
-            for key in dist_keys:
-                crt_stmt += f"`{key}`, "
-            crt_stmt = crt_stmt.rstrip(", ") + ")\n"
-        else:
-            LOGGER.warning(f"No distribution keys found for table {tbl_name}, clustering by first column")
-            first_key = list(int_column_dict.keys())[0]
-            crt_stmt = crt_stmt.rstrip(", \n") + f")\nCLUSTERED BY (`{first_key}`)\n"
-    #TODO: make number of buckets configurable
-    crt_stmt += f"INTO 4 BUCKETS "
-    crt_stmt = crt_stmt + f"STORED AS ORC TBLPROPERTIES ('transactional'='true')"
-    return int_column_dict, int_tbl_name, crt_stmt
+    return col_dict, tbl_name, crt_stmt
+
+def insert_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
+    #TODO error handling, making sure there are matching columns
+    cols_for_insert = ", ".join([col for col in src_cols.keys() if col in tgt_cols.keys()])
+    insert_stmt = f"INSERT INTO `{tgt_tbl}` SELECT {cols_for_insert} from {src_tbl}"
+    
+    return insert_stmt
 
 def get_csv_format(client):
 
@@ -417,7 +428,6 @@ def get_csv_format(client):
     return serde_props, tbl_props
 
 def generate_column_dict(tbl_name: str, type: str, client: Client, burst: bool = False) -> dict:
-    
     column_dict = {}
     resp = client.get(
         "/api/latest/hubs/{hub}/definition/channels/{channel}/tables/{table}/cols".format(
@@ -433,9 +443,10 @@ def generate_column_dict(tbl_name: str, type: str, client: Client, burst: bool =
     if not burst and type == 'internal':
         pass
     else:
-        column_dict['hvr_change_time'] = "timestamp"
+        #TODO metadata column custom naming, additional columns parsed from perository col properties
         column_dict['hvr_change_op'] = "int"
         column_dict['hvr_change_sequence'] = "varchar(45)"
+        column_dict['hvr_change_time'] = "timestamp" if type=='internal' else "varchar(50)"
 
     return column_dict
 
@@ -476,6 +487,133 @@ def convert_datatypes(dtype, attrs):
     elif dtype.startswith('date'):
         return "timestamp"
 
+def archive_files(tbl):
+    """
+    Move the files listed in options.files into {options.staging_hvr}/_hvr_archive.
+    Creates the archive directory (and any necessary parents) when missing.
+    """
+    if not options.staging_hvr:
+        raise ValueError("options.staging_hvr must be set before archiving files")
+
+    if not options.files:
+        LOGGER.debug("No files provided in options.files; nothing to archive")
+        return
+
+    hdfs = hdfs_connect(
+        options.hdfs_host,
+        options.hdfs_port,
+        options.hive_user
+    )
+
+    parsed_root = parse.urlparse(options.staging_hvr)
+    if parsed_root.scheme == 'hdfs' and parsed_root.netloc:
+        staging_root = parsed_root.path or '/'
+    archive_root = f"{staging_root}/_hvr_archive"
+    hdfs.create_dir(archive_root, recursive=True)
+
+    for raw_path in options.files:
+        if tbl in raw_path:
+            file_path = raw_path.strip()
+        else:
+            file_path = None
+        if not file_path:
+            continue
+
+        # Treat bare filenames as relative to the staging root.
+        if file_path.startswith("hdfs://") or file_path.startswith("/"):
+            src_path = file_path
+        else:
+            src_path = f"{staging_root}/{file_path.lstrip('/')}"
+
+        
+        info = hdfs.get_file_info(src_path)
+        if info.type != fs.FileType.File:
+            LOGGER.warning("Skipping %s; expected a file but found %s", src_path, info.type)
+            continue
+
+        if src_path.startswith(staging_root + "/"):
+            rel_path = src_path[len(staging_root) + 1 :]
+        else:
+            rel_path = posixpath.basename(src_path)
+
+        dest_path = f"{archive_root}/{rel_path}"
+        dest_parent = posixpath.dirname(dest_path)
+        if dest_parent:
+            hdfs.create_dir(dest_parent, recursive=True)
+
+        LOGGER.debug("Archiving %s to %s", src_path, dest_path)
+        hdfs.move(src_path, dest_path)
+
+def table_exists(cur, database, table_name):
+    cur.execute(f"SHOW TABLES in `{database}` LIKE '{table_name}'")
+    return cur.fetchone() is not None
+
+def describe_table(cur, database, table_name):
+    cur.execute(f"DESCRIBE `{database}`.`{table_name}`")
+    cols = {}
+    for name, data_type, *_ in cur.fetchall():
+        if name and name != "# col_name":
+            cols[name] = data_type
+    return cols
+
+def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict, cur: hive.Connection.cursor):
+    '''
+    DELETE 
+    {  0, 'd', "del",         "delete" },
+    {  3, 'u', "updbefkey",   "before key update" },
+    {  4, 'u', "updbefnkey",  "before update" },
+    { 10, 'd', "resdel",       "resilient delete" },
+    { 13, 'u', "resupdbefkey", "resilient before key update" },
+    { 20, 'd', "delpoor",       "poor delete" },
+    { 30, 'd', "resdelpoor",       "resilient poor delete" },
+
+    INSERT
+    {  1, 'i', "ins",         "insert" },
+    {  2, 'u', "upd",         "update" },
+    { 21, 'i', "inspoor",       "poor insert" },
+    { 22, 'u', "updpoor",       "poor update" },
+    { 11, 'i', "resins",       "resilient insert" },
+    { 12, 'u', "resupd",       "resilient update" },
+    { 31, 'i', "resinspoor",       "resilient poor insert" },
+    { 32, 'u', "resupdpoor",       "resilient poor update" },
+    { 41, 'i', "insrich", "enriched insert" },
+    { 42, 'u', "updrich", "enriched update" },
+    { 51, 'i', "resinsrich", "resilient enriched insert" },
+    { 52, 'u', "resupdrich", "resilient enriched update" }
+
+    TRUNCATE
+    {  5, 't', "trunc",       "truncate" },    
+    '''
+    cols_for_insert = [col for col in src_cols.keys() if col in tgt_cols.keys()]
+    merge_cols = f""
+    for i, col in enumerate(cols_for_insert):
+        merge_cols+= f"bas_.`{col}` = bur_.`{col}` AND "
+    cur.execute(f"SELECT COUNT(*) FROM {options.database}.`{src_tbl}` WHERE `hvr_change_op` in (0, 10, 20, 30)")
+    dels = cur.fetchone()[0]
+    cur.execute(f"SELECT COUNT(*) FROM {options.database}.`{src_tbl}` WHERE `hvr_change_op` in (3, 4, 13)")
+    bef_upd = cur.fetchone()[0]
+    cur.execute(f"SELECT COUNT(*) FROM {options.database}.`{src_tbl}` WHERE `hvr_change_op` in (1, 21, 11, 31, 41, 51)")
+    ins = cur.fetchone()[0]
+    cur.execute(f"SELECT COUNT(*) FROM {options.database}.`{src_tbl}` WHERE `hvr_change_op` in (2, 22, 12, 32, 42, 52)")
+    aft_upd = cur.fetchone()[0]
+    cur.execute(f"SELECT COUNT(*) FROM {options.database}.`{src_tbl}` WHERE `hvr_change_op`=5")
+    truncates = cur.fetchone()[0]
+
+    #Temporary
+    cur.execute("SET hive.auto.convert.join=false")
+    cur.execute("SET hive.auto.convert.join.noconditionaltask=false")
+
+    cur.execute(f"MERGE INTO {tgt_tbl} AS bas_ USING `{src_tbl}` AS bur_ ON ( {merge_cols}bur_.`hvr_change_op` in (0,3,4,10,13,20,30)) WHEN MATCHED THEN DELETE")
+    LOGGER.info(f"Integrated {dels+bef_upd} delete(s) for the table `{tgt_tbl}` ({dels} delete(s) and {bef_upd} before update(s))")
+    cur.execute(f"INSERT INTO {tgt_tbl} SELECT {', '.join(cols_for_insert)} FROM `{src_tbl}` WHERE `hvr_change_op` in (1, 21, 11, 31, 41, 51, 2, 22, 12, 32, 42, 52)")
+    LOGGER.info(f"Integrated {ins+aft_upd} insert(s) for the table `{tgt_tbl}` ({ins} insert(s) and {aft_upd} after update(s))")
+    if truncates > 0:
+        cur.execute(f"TRUNCATE TABLE `{tgt_tbl}`")
+        LOGGER.info(f"Integrated {truncates} truncate for the table `{tgt_tbl}`.")
+    
+    cur.execute(f"TRUNCATE TABLE `{src_tbl}`")
+    LOGGER.debug(f"Truncated burst table `{src_tbl}`")
+
 def main():
     
     client = Client(
@@ -491,20 +629,20 @@ def main():
         LOGGER.info("Refresh into HDFS successful.")
         if os.getenv('HVR_TBL_NAMES', '') == '':
             LOGGER.debug("No tables to process this cycle")
-            #return
+            return
         else:
             tbls = os.getenv('HVR_TBL_NAMES', '').split(':')
-            LOGGER.info(f"Tables to process: {tbls}")
+            LOGGER.info(f"Table(s) to process: {tbls}")
             LOGGER.debug(f"Column names: {os.getenv('HVR_COL_NAMES', '')}")
             cols = os.getenv('HVR_COL_NAMES', '').split(':')
             if os.getenv('HVR_FILE_LOC', '') != '':
                 options.staging_hvr = os.getenv('HVR_FILE_LOC', '')
                 LOGGER.debug(f"Staging HVR location set to: {options.staging_hvr}")
             LOGGER.debug(f"File names: {os.getenv('HVR_FILE_NAMES', '')}")
-            files = os.getenv('HVR_FILE_NAMES', '').split(':')
+            
             for tbl in tbls:
                 LOGGER.info(f"Processing table: {tbl}")
-                column_dict_ext, ext_tbl_nm, create_stmt_ext = create_external_table(tbl, client)
+                column_dict_ext, ext_tbl_nm, create_stmt_ext = create_table(tbl, client, burst=False, internal=False)
                 if len(cols[tbls.index(tbl)].split(',')) != len(column_dict_ext.keys()):
                     LOGGER.error(f"Number of columns for table {tbl} do not match the repository definition")
                     raise ValueError("Column count mismatch")
@@ -515,7 +653,7 @@ def main():
                 LOGGER.debug(f"Create statement:\n{create_stmt_ext}")
                 cur.execute(create_stmt_ext)
                 LOGGER.info(f"Created external table {ext_tbl_nm}")
-                _, int_tbl_nm, create_stmt_int = create_internal_table(tbl, client)
+                column_dict_int, int_tbl_nm, create_stmt_int = create_table(tbl, client, burst=False, internal=True)
                 LOGGER.info(f"Dropping internal table {int_tbl_nm} if exists")
                 cur.execute(f'''DROP TABLE IF EXISTS `{options.database}`.`{int_tbl_nm}`''')
                 LOGGER.debug(f"Dropped table {int_tbl_nm}")
@@ -523,55 +661,102 @@ def main():
                 LOGGER.debug(f"Create statement:\n{create_stmt_int}")
                 cur.execute(create_stmt_int)
                 LOGGER.info(f"Created internal table {int_tbl_nm}")
+                cur.execute(insert_data(ext_tbl_nm, int_tbl_nm, column_dict_ext, column_dict_int, client))
+                LOGGER.info(f"Data inserted into '{int_tbl_nm}'")
+                LOGGER.info(f"Archiving files on HDFS")
+                archive_files(tbl)
 
     if options.mode == 'integ_end':
-        LOGGER.info("Integ cycle end")
+        LOGGER.info("Integrate into HDFS successful")
         # Tables to process this cycle
         if os.getenv('HVR_TBL_NAMES', '') == '':
             LOGGER.debug("No tables to process this cycle")
-            #return
+            return
         else:
             tbls = os.getenv('HVR_TBL_NAMES', '').split(':')
-            LOGGER.debug(f"Tables to process this cycle: {tbls}")
-        LOGGER.info("Creating burst tables")
-        # Columns for each table:
-        cols = os.getenv('HVR_COL_NAMES', '').split(':')
-        if cols != ['']:
-            if len(tbls) != len(cols):
-                LOGGER.error("Number of tables and columns do not match")
-                #return
-            tbl_dict = {}
-            for i, tbl in enumerate(tbls):
-                tbl_dict[tbl] = cols[i].split(',')
-        LOGGER.info(f"Column names: {os.getenv('HVR_COL_NAMES', '')}")
-        LOGGER.info(f"File locations: {os.getenv('HVR_FILE_LOC', '')}")
-        LOGGER.info(f"File names: {os.getenv('HVR_FILE_NAMES', '')}")
+            LOGGER.info(f"Table(s) to process: {tbls}")
+            LOGGER.debug(f"Column names: {os.getenv('HVR_COL_NAMES', '')}")
+            cols = os.getenv('HVR_COL_NAMES', '').split(':')
+            if os.getenv('HVR_FILE_LOC', '') != '':
+                options.staging_hvr = os.getenv('HVR_FILE_LOC', '')
+                LOGGER.debug(f"Staging HVR location set to: {options.staging_hvr}")
+            LOGGER.debug(f"File names: {os.getenv('HVR_FILE_NAMES', '')}")
+            
+            for tbl in tbls:
+                LOGGER.info(f"Processing table: {tbl}")
+                column_dict_ext, ext_tbl_nm, create_stmt_ext = create_table(tbl, client, burst=True, internal=False)
+                if len(cols[tbls.index(tbl)].split(',')) != len(column_dict_ext.keys()):
+                    LOGGER.error(f"Number of columns for table {tbl} do not match the repository definition")
+                    raise ValueError("Column count mismatch")
+                if table_exists(cur, options.database, ext_tbl_nm):
+                    db_cols = describe_table(cur, options.database, ext_tbl_nm)
+                    for col, dtype in db_cols.items():
+                        if col in column_dict_ext.keys():
+                            if dtype == column_dict_ext[col]:
+                                continue
+                            else:
+                                LOGGER.info(f"Dropping external table {ext_tbl_nm} due to data type mismatch")
+                                cur.execute(f'''DROP TABLE IF EXISTS `{options.database}`.`{ext_tbl_nm}`''')
+                                LOGGER.debug(f"Dropped table {ext_tbl_nm}")
+                                LOGGER.info(f"Creating external table for {tbl}")
+                                LOGGER.debug(f"Create statement:\n{create_stmt_ext}")
+                                cur.execute(create_stmt_ext)
+                                LOGGER.info(f"Created external table {ext_tbl_nm}")
+                        else:
+                            LOGGER.info(f"Dropping external table {ext_tbl_nm} due to column mismatch")
+                            cur.execute(f'''DROP TABLE IF EXISTS `{options.database}`.`{ext_tbl_nm}`''')
+                            LOGGER.debug(f"Dropped table {ext_tbl_nm}")
+                            LOGGER.info(f"Creating external table for {tbl}")
+                            LOGGER.debug(f"Create statement:\n{create_stmt_ext}")
+                            cur.execute(create_stmt_ext)
+                            LOGGER.info(f"Created external table {ext_tbl_nm}")
+                else:
+                    LOGGER.info(f"Creating external table for {tbl}")
+                    LOGGER.debug(f"Create statement:\n{create_stmt_ext}")
+                    cur.execute(create_stmt_ext)
+                    LOGGER.info(f"Created external table {ext_tbl_nm}")
+
+                column_dict_int, int_tbl_nm, create_stmt_int = create_table(tbl, client, burst=True, internal=True)
+                if table_exists(cur, options.database, int_tbl_nm):
+                    db_cols = describe_table(cur, options.database, int_tbl_nm)
+                    for col, dtype in db_cols.items():
+                        if col in column_dict_int.keys():
+                            if dtype == column_dict_int[col]:
+                                continue
+                            else:
+                                LOGGER.info(f"Dropping internal table {int_tbl_nm} due to data type mismatch")
+                                cur.execute(f'''DROP TABLE IF EXISTS `{options.database}`.`{int_tbl_nm}`''')
+                                LOGGER.debug(f"Dropped table {int_tbl_nm}")
+                                LOGGER.info(f"Creating internal table for {tbl}")
+                                LOGGER.debug(f"Create statement:\n{create_stmt_int}")
+                                cur.execute(create_stmt_int)
+                                LOGGER.info(f"Created internal table {int_tbl_nm}")
+                        else:
+                            LOGGER.info(f"Dropping internal table {int_tbl_nm} due to column mismatch")
+                            cur.execute(f'''DROP TABLE IF EXISTS `{options.database}`.`{int_tbl_nm}`''')
+                            LOGGER.debug(f"Dropped table {ext_tbl_nm}")
+                            LOGGER.info(f"Creating internal table for {tbl}")
+                            LOGGER.debug(f"Create statement:\n{create_stmt_int}")
+                            cur.execute(create_stmt_int)
+                            LOGGER.info(f"Created internal table {int_tbl_nm}")
+                else:    
+                    LOGGER.info(f"Creating internal table for {tbl}")
+                    LOGGER.debug(f"Create statement:\n{create_stmt_int}")
+                    cur.execute(create_stmt_int)
+                    LOGGER.info(f"Created internal table {int_tbl_nm}")
+                #cur.execute(insert_data(ext_tbl_nm, int_tbl_nm, column_dict_ext, column_dict_int))
+                LOGGER.info(f"Data inserted into '{int_tbl_nm}'")
+                LOGGER.info(f"Merging data from {int_tbl_nm} into {tbl}")
+                if not table_exists(cur, options.database, tbl):
+                    raise ValueError(f"Target base table {tbl} doesn't exist.")
+                base_cols = describe_table(cur, options.database, tbl)
+                merge_data(int_tbl_nm, tbl, column_dict_int, base_cols, cur)
+                LOGGER.info(f"Archiving files on HDFS")
+                archive_files(tbl)
     
     cur.close()
     conn.close()
-    
-    #hdfs = hdfs_connect(host=options.hdfs_host, port=options.hdfs_port, user='ubuntu')
-    # List directory contents
-    # for info in hdfs.get_file_info(fs.FileSelector('/data/hvr')):
-    #     print(info.path)
 
-    #with hdfs.open_input_file('/data/hvr/20251014135813080-outpatient_provider.csv') as f:
-    #    head = f.read(1024).decode('utf-8')
-    #    print(repr(head))
-    # sample = head
-    # dialect = csv.Sniffer().sniff(sample)
-    # print(dialect.delimiter)
-    # print(f"{dialect.lineterminator}")
-    # print(dialect.escapechar)
-    # match = re.search(r'(\r\n|\r|\n)', head)
-    # lineterm = match.group(1) if match else None
-    # print(f"Line terminator: {repr(lineterm)}")
-
-    # Read file
-    # with hdfs.open_input_file('/data/hvr/20251012150526254-physician_visits.csv') as f:
-    #    data = f.read()
-    #    print(data)
-    
     # These set of statements are ran by HVR 5 as well when creating ACID tables
     # cur.execute('''SET hive.support.concurrency=true''')
     # cur.execute('''SET hive.exec.dynamic.partition.mode=nonstrict''')
@@ -636,35 +821,8 @@ def main():
 
 if __name__ == "__main__":
     options = process_args(sys.argv)
-    options.hub = 'hvrhub'
-    options.channel = 'ora19_hdfs'
-
     main()
-    
-    '''
-    # req = requests.post(
-    #     client.uri + "/auth/v1/password",
-    #     data=json.dumps(
-    #         {
-    #             "username": client.username,
-    #             "password": client.password,
-    #             "refresh": "token",
-    #         }
-    #     ),
-    #     headers=client.header_nonauth(),
-    #     verify=client.verify_ssl
-    # )
-    # print(req.status_code)
-    # print(req.text)
-    # print(req.headers)
-    # print(req.json())
-    
-    # resp = client.get('/api/v6.2.5.9/hubs/hvrhub/definition/channels/psq_hdfs/tables',{'fetch':'cols'}, {}, None, True)
-    # print(resp)
-    #"/api/latest/hubs/{hub}/definition/channels/{channel}/tables/{table}".format(
-    #     hub=options.hub, channel=options.channel, table=tablename), {'fetch':'cols'}, {}, None, True
-    #print(options.mode, options.location, options.channel, options.hvr_opts, options.trace)
-    '''
+
 # Notes:
 '''
 1. Parse runtime arguments ➜ derive list of tables to process this cycle.

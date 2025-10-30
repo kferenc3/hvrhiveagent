@@ -10,7 +10,7 @@
 #     python hvrhiveagent.py mode loc chn agrs
 #   
 # DESCRIPTION
-#     This script can be used to send table rows into Hive tables
+#     This script can be used to refresh and integrate data into HIVE ACID tables from HDFS
 #
 # OPTIONS
 #
@@ -24,12 +24,33 @@
 #           1 - Warnings are logged in addition to level 0
 #           2 - Detailed debug level tracing
 #
-#     HVR_HIVEAGENT_STAGINGDB
+#     HVR_HIVEAGENT_STAGINGDB (mandatory)
 #        HVR staging area in HDFS that the database can reach. E.g. hdfs://hostname:port/path
-#
+#            
 #     HVR_HIVEAGENT_DISTKEYS
 #         Key-pair values of distribution keys for each table. Tables are separated by ';', keys by ','
 #         E.g.: tbl2:key1,key2;tbl2:key1,key2,key3
+#
+#     HVR_HUB_PWD (mandatory)
+#        Password for the hubserver. Used for API calls to the repository
+#
+#     HIVE_HOST (mandatory)
+#        Hostname or IP address of the HIVE database
+#
+#     HIVE_DB (mandatory)
+#        Name of the HIVE DB
+#
+#     HIVE_USER (mandatory)
+#        User for operations in HIVE
+# 
+#     HIVE_PORT (mandatory)
+#        Hive database port
+# 
+#     HDFS_HOST (mandatory)
+#       Hostname or IP address of the HDFS location
+# 
+#     HDFS_PORT (mandatory)
+#       HDFS port number
 #
 # CHANGE_LOG
 #     99/99/2025 FK: Initial release
@@ -38,12 +59,8 @@
 '''
 HVR environment variables that can be useful:
     'HVR_AGENT_BEGIN_TSTAMP', 
-	'HVR_BASE_NAMES'
-	'HVR_COL_NAMES': <tables delimited by :, cols delimited by ,>, 
-	'HVR_COL_NAMES_BASE'
 	'HVR_CONFIG'
 	'HVR_DAEMON'
-	'HVR_FILE_LOC': 'hdfs://63.178.166.42:9000/data/hvr', 
 	'HVR_HOME'
 	'HVR_HUB'
 	'HVR_JOB_NAME'
@@ -66,8 +83,6 @@ from pyhive import hive
 import logging
 import time
 import json
-import csv
-import re
 import posixpath
 from urllib import parse
 from dotenv import load_dotenv
@@ -89,26 +104,10 @@ LOGGER.addHandler(console_handler)
 LOGGER.setLevel(logging.INFO)
 #############################
 
-#############################
-# These are temporary until development
-HIVE_HOST = os.environ.get("HIVE_HOST", '')
-HIVE_DB   = os.environ.get("HIVE_DB", '')
-HIVE_USER = os.environ.get("HIVE_USER", '')
-#############################
-
 VERSION = "0.1"
-DELTA_BURST_SUFFIX     = "__bur"
-UNMANAGED_BURST_SUFFIX = "__umb"
-
-class FileOps:
-    CHECK       = 0x01
-    DELETE      = 0x02
-    CLEANUP     = 0x04
-
-DEFAULT_FILEOPS = (FileOps.CHECK | FileOps.DELETE)
-ALL_FILEOPS = (FileOps.CHECK | FileOps.DELETE | FileOps.CLEANUP)
 
 class RefreshOptions:
+    '''Not used yet'''
     num_slices = None
     slice_num = None
     slices_done = 0
@@ -316,7 +315,7 @@ def process_args(argv):
     options.hdfs_host  = os.getenv('HDFS_HOST', '')
     options.hdfs_port  = int(os.getenv('HDFS_PORT', '9000'))
     options.trace = int(os.getenv('HVR_HIVEAGENT_TRACE', '0'))
-    options.staging_hvr = os.getenv('HVR_HIVEAGENT_STAGINGHVR', '')
+    options.staging_hvr = os.getenv('HVR_FILE_LOC', '')
     options.staging_db  = os.getenv('HVR_HIVEAGENT_STAGINGDB', '')
     options.distribution_keys = os.getenv('HVR_HIVEAGENT_DISTKEYS', '')
     if options.trace < 0 or options.trace > 2:
@@ -511,38 +510,39 @@ def archive_files(tbl):
     archive_root = f"{staging_root}/_hvr_archive"
     hdfs.create_dir(archive_root, recursive=True)
 
-    for raw_path in options.files:
-        if tbl in raw_path:
-            file_path = raw_path.strip()
-        else:
-            file_path = None
-        if not file_path:
-            continue
+    for tbl_files in options.files:
+        for raw_path in tbl_files.split(','):
+            if tbl in raw_path:
+                file_path = raw_path.strip()
+            else:
+                file_path = None
+            if not file_path:
+                continue
 
-        # Treat bare filenames as relative to the staging root.
-        if file_path.startswith("hdfs://") or file_path.startswith("/"):
-            src_path = file_path
-        else:
-            src_path = f"{staging_root}/{file_path.lstrip('/')}"
+            # Treat bare filenames as relative to the staging root.
+            if file_path.startswith("hdfs://") or file_path.startswith("/"):
+                src_path = file_path
+            else:
+                src_path = f"{staging_root}/{file_path.lstrip('/')}"
 
-        
-        info = hdfs.get_file_info(src_path)
-        if info.type != fs.FileType.File:
-            LOGGER.warning("Skipping %s; expected a file but found %s", src_path, info.type)
-            continue
+            
+            info = hdfs.get_file_info(src_path)
+            if info.type != fs.FileType.File:
+                LOGGER.warning("Skipping %s; expected a file but found %s", src_path, info.type)
+                continue
 
-        if src_path.startswith(staging_root + "/"):
-            rel_path = src_path[len(staging_root) + 1 :]
-        else:
-            rel_path = posixpath.basename(src_path)
+            if src_path.startswith(staging_root + "/"):
+                rel_path = src_path[len(staging_root) + 1 :]
+            else:
+                rel_path = posixpath.basename(src_path)
 
-        dest_path = f"{archive_root}/{rel_path}"
-        dest_parent = posixpath.dirname(dest_path)
-        if dest_parent:
-            hdfs.create_dir(dest_parent, recursive=True)
+            dest_path = f"{archive_root}/{rel_path}"
+            dest_parent = posixpath.dirname(dest_path)
+            if dest_parent:
+                hdfs.create_dir(dest_parent, recursive=True)
 
-        LOGGER.debug("Archiving %s to %s", src_path, dest_path)
-        hdfs.move(src_path, dest_path)
+            LOGGER.debug("Archiving %s to %s", src_path, dest_path)
+            hdfs.move(src_path, dest_path)
 
 def table_exists(cur, database, table_name):
     cur.execute(f"SHOW TABLES in `{database}` LIKE '{table_name}'")
@@ -599,7 +599,7 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict, cur: 
     cur.execute(f"SELECT COUNT(*) FROM {options.database}.`{src_tbl}` WHERE `hvr_change_op`=5")
     truncates = cur.fetchone()[0]
 
-    #Temporary
+    #Temporary - Most likely this is not needed on a properly configured HIVE db
     cur.execute("SET hive.auto.convert.join=false")
     cur.execute("SET hive.auto.convert.join.noconditionaltask=false")
 
@@ -615,16 +615,21 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict, cur: 
     LOGGER.debug(f"Truncated burst table `{src_tbl}`")
 
 def main():
-    
+    #TODO simplify, refactor main, remove repetitions.
     client = Client(
         uri="https://localhost:4341",
         username="ldpadmin",
         password=os.environ.get("HVR_HUB_PWD", ""),
         verify_ssl=False
     )
-    conn = hive_connect(host=HIVE_HOST, port=10000, user=HIVE_USER, database=HIVE_DB)
-    LOGGER.debug(f"Connected to Hive at {HIVE_HOST}:{10000}, database: {HIVE_DB} as user: {HIVE_USER}")
+    conn = hive_connect(host=options.hive_host, port=options.hive_port, user=options.hive_user, database=options.database)
+    LOGGER.debug(f"Connected to Hive at {options.hive_host}:{options.hive_port}, database: {options.database} as user: {options.hive_user}")
     cur  = conn.cursor()
+    # These set of statements are ran by HVR 5 as well when creating ACID tables. If these are already turned on we can skip, but leave this here in case we need it.
+    # cur.execute('''SET hive.support.concurrency=true''')
+    # cur.execute('''SET hive.exec.dynamic.partition.mode=nonstrict''')
+    # cur.execute('''SET hive.txn.manager=org.apache.hadoop.hive.ql.lockmgr.DbTxnManager''')
+    # cur.execute('''SET hive.lazysimple.extended_boolean_literal=true''')
     if options.mode == 'refr_write_end':
         LOGGER.info("Refresh into HDFS successful.")
         if os.getenv('HVR_TBL_NAMES', '') == '':
@@ -635,9 +640,6 @@ def main():
             LOGGER.info(f"Table(s) to process: {tbls}")
             LOGGER.debug(f"Column names: {os.getenv('HVR_COL_NAMES', '')}")
             cols = os.getenv('HVR_COL_NAMES', '').split(':')
-            if os.getenv('HVR_FILE_LOC', '') != '':
-                options.staging_hvr = os.getenv('HVR_FILE_LOC', '')
-                LOGGER.debug(f"Staging HVR location set to: {options.staging_hvr}")
             LOGGER.debug(f"File names: {os.getenv('HVR_FILE_NAMES', '')}")
             
             for tbl in tbls:
@@ -661,14 +663,13 @@ def main():
                 LOGGER.debug(f"Create statement:\n{create_stmt_int}")
                 cur.execute(create_stmt_int)
                 LOGGER.info(f"Created internal table {int_tbl_nm}")
-                cur.execute(insert_data(ext_tbl_nm, int_tbl_nm, column_dict_ext, column_dict_int, client))
+                cur.execute(insert_data(ext_tbl_nm, int_tbl_nm, column_dict_ext, column_dict_int))
                 LOGGER.info(f"Data inserted into '{int_tbl_nm}'")
                 LOGGER.info(f"Archiving files on HDFS")
                 archive_files(tbl)
 
     if options.mode == 'integ_end':
         LOGGER.info("Integrate into HDFS successful")
-        # Tables to process this cycle
         if os.getenv('HVR_TBL_NAMES', '') == '':
             LOGGER.debug("No tables to process this cycle")
             return
@@ -744,7 +745,7 @@ def main():
                     LOGGER.debug(f"Create statement:\n{create_stmt_int}")
                     cur.execute(create_stmt_int)
                     LOGGER.info(f"Created internal table {int_tbl_nm}")
-                #cur.execute(insert_data(ext_tbl_nm, int_tbl_nm, column_dict_ext, column_dict_int))
+                cur.execute(insert_data(ext_tbl_nm, int_tbl_nm, column_dict_ext, column_dict_int))
                 LOGGER.info(f"Data inserted into '{int_tbl_nm}'")
                 LOGGER.info(f"Merging data from {int_tbl_nm} into {tbl}")
                 if not table_exists(cur, options.database, tbl):
@@ -756,75 +757,13 @@ def main():
     
     cur.close()
     conn.close()
-
-    # These set of statements are ran by HVR 5 as well when creating ACID tables
-    # cur.execute('''SET hive.support.concurrency=true''')
-    # cur.execute('''SET hive.exec.dynamic.partition.mode=nonstrict''')
-    # cur.execute('''SET hive.txn.manager=org.apache.hadoop.hive.ql.lockmgr.DbTxnManager''')
-    # cur.execute('''SET hive.lazysimple.extended_boolean_literal=true''')
-    # cur.execute('''DROP TABLE IF EXISTS `default`.`district`''')
-    # print("Dropped table district if existed")
-    # cur.execute(
-    #     '''
-    #         CREATE TABLE `default`.`district` ( `d_id` int, 
-    #         `d_w_id` int, 
-    #         `d_ytd` decimal(12,2), 
-    #         `d_tax` decimal(4,4), 
-    #         `d_next_o_id` decimal(38,4), 
-    #         `d_name` varchar(40), 
-    #         `d_street_1` varchar(80), 
-    #         `d_street_2` varchar(80), 
-    #         `d_city` varchar(80), 
-    #         `d_state` char(8), 
-    #         `d_zip` char(36)) \
-    #         CLUSTERED BY (`d_id`) \
-    #         INTO 1 BUCKETS STORED AS orc TBLPROPERTIES ('transactional'='true')
-    #     ''')
     
-    # cur.execute('''DROP TABLE IF EXISTS `default`.`district__x`''')
-    # print("Dropped table district__x if existed")
-    # cur.execute(create_str)
-    # print(f"Created table district__x")
-    # cur.execute(
-    #     '''
-    #         CREATE EXTERNAL TABLE `district__x` ( 
-    #         `d_id` int, 
-    #         `d_w_id` int, 
-    #         `d_ytd` decimal(12,2), 
-    #         `d_tax` decimal(4,4), 
-    #         `d_next_o_id` decimal(38,4), 
-    #         `d_name` varchar(10), 
-    #         `d_street_1` varchar(20), 
-    #         `d_street_2` varchar(20), 
-    #         `d_city` varchar(20), 
-    #         `d_state` char(2), 
-    #         `d_zip` char(9) ) 
-    #         ROW FORMAT SERDE 'org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe' 
-    #         WITH SERDEPROPERTIES (
-    #                 "field.delim"=",",
-    #                 "line.delim"="\\n",
-    #                 "escape.delim"="\\\\",
-    #                 "serialization.null.format"="\\\\N",
-    #                 "hive.lazysimple.extended_boolean_literal"="true"
-    #                 )   
-    #         STORED AS TEXTFILE  LOCATION 'hdfs://localhost:9000/data/hvr/postgres/hivechn/hive/district/' 
-    #     ''')
-    #print(f"Created table {TBL}")
-    # # Moves (or copies, depending on HDFS permissions) the file into the table's storage location
-    # cur.execute(f"LOAD DATA INPATH '{CSV_FILE}' INTO TABLE {TBL}")
-    # print(f"Loaded data from {CSV_FILE} into table {TBL}")
-    #cur.execute(f"SELECT COUNT(*) FROM {TBL}")
-    #row_count = cur.fetchone()[0]
-    #print(f"Table {TBL} has {row_count} rows")
-    #cur.close()
-    #conn.close()
-
 if __name__ == "__main__":
     options = process_args(sys.argv)
     main()
 
-# Notes:
 '''
+NOTES:
 1. Parse runtime arguments ➜ derive list of tables to process this cycle.
   • Validate the list is non-empty and contains fully-qualified names (schema.tbl) to avoid collisions.
 2. Fetch current metadata for each table from the HVR catalogs (hvr_column, hvr_table) or another trusted repository.

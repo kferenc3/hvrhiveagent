@@ -10,7 +10,10 @@
 #     python hvrhiveagent.py mode loc chn agrs
 #   
 # DESCRIPTION
-#     This script can be used to refresh and integrate data into HIVE ACID tables from HDFS
+#     This script can be used to refresh and integrate data into HIVE ACID tables from HDFS.
+#     Generate keys with: 
+#     openssl genpkey -algorithm RSA -out private.pem -pkeyopt rsa_keygen_bits:2048
+#     openssl rsa -in private.pem -RSAPublicKey_out -out public.pem
 #
 # OPTIONS
 #     -r - create (re-create tables during refresh)
@@ -25,21 +28,22 @@
 #           1 - Warnings are logged in addition to level 0
 #           2 - Detailed debug level tracing
 #
+#     HVR_HIVEAGENT_HVRCONNECT (mandatory)
+#        The connection string to the HVR hub in the following format encrypted: <uri> <hubname> <username> refr/pwd <secret>.
+#        E.g: The string with password authentication: http://localhost:4341 hvrhub hubuser pwd password. This string has to be encrypted using the hvr_pwd_encrypt.py function.
+#        The resulting encrypted string should be the value of this variable
+#
+#     HVR_HIVEAGENT_VERIFYSSL (optional)
+#        0 - False
+#        1 - True (default)
+#        If not provided then it is assumed true. Used for SSL certificate verification when connecting to an HTTPS enabled hubserver
+#        
 #     HVR_HIVEAGENT_STAGINGDB (mandatory)
 #        HVR staging area in HDFS that the database can reach. E.g. hdfs://hostname:port/path
 #            
 #     HVR_HIVEAGENT_DISTKEYS
 #         Key-pair values of distribution keys for each table. Tables are separated by ';', keys by ','
 #         E.g.: tbl2:key1,key2;tbl2:key1,key2,key3
-#
-#     HVR_HUB_URI (mandatory)
-#        URI of the hubserver for API calls. E.g. http://localhost:4341
-#
-#     HVR_HUB_PWD (mandatory)
-#        Password for the hubserver. Used for API calls to the repository
-#
-#     HVR_HUB_USER (manadatory)   
-#        User for the Hubserver login
 #
 #     HIVE_HOST (mandatory)
 #        Hostname or IP address of the HIVE database
@@ -84,6 +88,7 @@ HVR environment variables that can be useful:
 
 import os
 import sys
+import base64
 import requests
 import pyarrow.fs as fs
 from pyhive import hive
@@ -95,12 +100,14 @@ import getopt
 from urllib import parse
 from dotenv import load_dotenv
 from typing import Dict, List, Tuple
+from cryptography.hazmat.primitives import serialization, hashes
+from cryptography.hazmat.primitives.asymmetric import padding
 
 load_dotenv()
 #############################
 # Logging configuration
 LOGGER = logging.getLogger("hvrhiveagent")
-formatter = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(lineno)d - %(message)s ")
+formatter = logging.Formatter("%(name)s - %(levelname)s - %(lineno)d - %(message)s ")
 LOG_LEVELS = {
         0: "INFO",                    # Logging disabled
         1: "WARNING",
@@ -125,10 +132,19 @@ class RefreshOptions:
     lock_fd = -1
     done_file = None
 
+class Connections:
+    hvr6 = None
+    odbc = None
+    cursor = None
+    s3_client = None
+    s3_resource = None
+    azstore_service = None
+
 class Options:
     hvr_home = ''
     hvr_config = ''
     hvr_tmp = '/tmp'
+    hvr_connect_string = ''
     hub = ''
     hub_user = ''
     hub_pwd = ''
@@ -150,6 +166,8 @@ class Options:
     files = ''
     tables = []
     recreate_tables_on_refresh = False
+    connections = Connections()
+    verify_ssl = True
     #locgroup = ''
     #agent_env = {}
     #dsn = None
@@ -205,30 +223,35 @@ class Options:
     #truncate_target_on_refresh = True
     #unmanaged_burst = False
     #use_wasb = False
-    #verify_ssl = True
 
-class Connections:
-    hvr6 = None
-    odbc = None
-    cursor = None
-    s3_client = None
-    s3_resource = None
-    azstore_service = None
+#TODO BaseClient implementation so Hive and HDFS connection can also use pwd encryption
+# class BaseClient:
+#     def __init__(self, connection_string: str | None = None):
+#         self.connection_string = connection_string
+#         if connection_string:
+#             self.parse_connect_string()
+    
+#     def parse_connect_sting():
+#         raise NotImplementedError
+    
+#     def pwd_en_de_crypt():
+#         raise NotImplementedError
 
 class Client:
     
-    username: str
-    password: str
-    uri: str
-    bearer_token: str = None
-    bearer_token_valid_until: int = 0
-    verify_ssl: bool = True
-
-    def __init__(self, uri=None, username=None, password=None, verify_ssl=True):
-        self.username = username
-        self.password = password
-        self.uri = uri
+    def __init__(self, connection_string: str = None, verify_ssl: bool = True):
+        self.connection_string = connection_string
         self.verify_ssl = verify_ssl
+        parsed = self.parse_connect_string()
+        self.username = parsed['username']
+        self.uri = parsed['uri']
+        self.hub = parsed['hub']
+        self.password = parsed.get('password','')        
+        self.refresh_token = parsed.get('refresh_token','')
+        self.refresh_token_valid_until = parsed.get('refresh_token_valid_until', 0)
+        self.bearer_token = None
+        self.bearer_token_valid_until = 0
+        
 
     def login(self):
         self.login_token()
@@ -248,25 +271,48 @@ class Client:
         # ToDo - use refresh token if possible
         if self.bearer_token_valid_until < time.time():
             try:
-                rq = requests.post(
-                    self.uri + "/auth/v1/password",
-                    data=json.dumps(
-                        {
-                            "username": self.username,
-                            "password": self.password,
-                            "refresh": "token",
-                        }
-                    ),
-                    headers=self.header_nonauth(),
-                    verify=self.verify_ssl
-                )
+                #If the bearer token expired check if there is a refresh token stored
+                if self.refresh_token:
+                    #If the refresh token is still valid use that for authentication
+                    if self.refresh_token_valid_until > time.time():
+                        rq = requests.post(
+                        self.uri + "/auth/v1/refresh",
+                        data=json.dumps(
+                            {
+                                "refresh_token": self.pwd_en_de_crypt(bytes(self.refresh_token, 'utf-8'), 'decrypt'),
+                                "refresh": "token"
+                            }
+                        ),
+                        headers=self.header_nonauth(),
+                        verify=self.verify_ssl
+                        )
+                #If the refresh token is also expired fall back to password auth
+                else:
+                    rq = requests.post(
+                        self.uri + "/auth/v1/password",
+                        data=json.dumps(
+                            {
+                                "username": self.username,
+                                "password": self.password,
+                                "refresh": "token",
+                            }
+                        ),
+                        headers=self.header_nonauth(),
+                        verify=self.verify_ssl
+                    )
                 if rq.ok:
                     self.bearer_token = rq.json()["access_token"]
                     # Force renew 60 seconds before expiry
                     self.bearer_token_valid_until = time.time() + (
                         rq.json()["expires_in"] - 60
                     )
+                    # Store the new refresh token encrypted
+                    self.refresh_token = self.pwd_en_de_crypt(rq.json()["refresh_token"],'encrpyt')
+                    # Force renew 1 day before expiry
+                    self.refresh_token_valid_until = time.time() + 604800 - (24 * 60 * 60)
                     return self.bearer_token
+                elif rq.status_code == 403:
+                    raise Exception("Refresh token invalid or expired")
 
             except Exception as e:
                 raise ConnectionError(
@@ -294,6 +340,56 @@ class Client:
                 return rq.text
             else:
                 return None
+    
+    def parse_connect_string(self) -> dict:
+        hvr_connect = self.pwd_en_de_crypt(self.connection_string, 'decrypt')
+        if hvr_connect == '':
+            raise ValueError("Invalid connection string")
+        args = hvr_connect.strip().split(' ')
+        for a in range(0, len(args)):
+            if args[a].startswith("'"):
+                astr = args[a]
+                args[a] = astr[1:-1]
+        for arg in args:
+            if arg[0] == "'":
+                arg = arg[1:-1]
+        if len(args) != 5:
+            raise ValueError("Expecting HVR connection in the form '<uri> <hubname> <username> refr/pwd <secret>'")
+        uri, hub, username, secret_type, secret = args
+        result = {"uri": uri.lstrip("-R"), "hub": hub, "username": username}
+        if secret_type == "pwd":
+            result["password"] = self.pwd_en_de_crypt(secret, "encrypt")
+        elif secret_type == "refr":
+            result["refresh_token"] = self.pwd_en_de_crypt(secret, "encrypt")
+            result["refresh_token_valid_until"] = time.time() + 604800 - (24 * 60 * 60)
+        else:
+            raise ValueError(f"Secret type must be 'pwd' or 'refr'. Found {arg[3]}")
+        return result
+
+    def pwd_en_de_crypt(self, msg, mode):
+        #TODO proper error handling
+        privloc = os.environ.get('HVR_ENCRYPT_PRIVKEY')
+        publoc = os.environ.get('HVR_ENCRYPT_PUBKEY')
+        if mode == 'encrypt':
+            with open(publoc, mode='rb') as pubfile:
+                pubdat = pubfile.read()
+            public_key = serialization.load_pem_public_key(pubdat)
+            pwd = base64.b64encode(public_key.encrypt(
+                msg.encode('utf8'),
+                padding.PKCS1v15(),
+            )).decode('ascii')
+        elif mode == 'decrypt':
+            with open(privloc, mode='rb') as privfile:
+                privdat = privfile.read()
+                private_key = serialization.load_pem_private_key(
+                    privdat,
+                    password=None,
+                )
+                pwd = private_key.decrypt(
+                    base64.b64decode(msg),
+                    padding.PKCS1v15(),
+                ).decode('utf-8')
+        return pwd
 
 def hdfs_connect(host, port, user):
     hdfs = fs.HadoopFileSystem(host=host, port=port, user=user)
@@ -303,7 +399,7 @@ def hive_connect(host, port, user, database):
     conn = hive.Connection(host=host, port=port, username=user, database=database)
     return conn
 
-def process_args(argv):
+def process_args(argv) -> Options:
     options = Options()
     if len(argv) < 4:
         print("Usage: hvrhiveagent.py mode loc chn [args]")
@@ -322,10 +418,6 @@ def process_args(argv):
     options.hvr_home   = os.getenv('HVR_HOME', '')
     options.hvr_config = os.getenv('HVR_CONFIG', '')
     options.hvr_tmp    = os.getenv('HVR_TMP', '/tmp')
-    options.hub        = os.getenv('HVR_HUB', '')
-    options.hub_user   = os.getenv('HVR_HUB_USER', '')
-    options.hub_pwd    = os.getenv('HVR_HUB_PWD', '')
-    options.hub_uri    = os.getenv('HVR_HUB_URI', '')
     options.files      = os.getenv('HVR_FILE_NAMES', '').split(':')
     options.tables     = os.getenv('HVR_TBL_NAMES', '').split(':')
     options.columns    = os.getenv('HVR_COL_NAMES', '').split(':')
@@ -339,10 +431,13 @@ def process_args(argv):
     options.staging_hvr = os.getenv('HVR_FILE_LOC', '')
     options.staging_db  = os.getenv('HVR_HIVEAGENT_STAGINGDB', '')
     options.distribution_keys = os.getenv('HVR_HIVEAGENT_DISTKEYS', '')
+    options.hvr_connect_string = os.getenv('HVR_HIVEAGENT_HVRCONNECT', '')
+    options.verify_ssl = False if int(os.getenv('HVR_HIVEAGENT_VERIFYSSL', '1')) == 0 else True 
     if options.trace < 0 or options.trace > 2:
         options.trace = 0
         LOGGER.info("Invalid HVR_HIVEAGENT_TRACE value, using 0 (no tracing)")
     LOGGER.setLevel(LOG_LEVELS.get(options.trace, "DEBUG"))
+    #options.connections.hvr6 = initialize_hvr_connect()
 
     return options
 
@@ -692,13 +787,15 @@ def process_table(tbl, cur, client, refr: bool = False, recreate: bool = False):
     archive_files(tbl)
 
 def main():
-    #TODO simplify, refactor main, remove repetitions.
-    client = Client(
-        uri=options.hub_uri,
-        username=options.hub_user,
-        password=options.hub_pwd,
-        verify_ssl=False
-    )
+
+    if options.hvr_connect_string:
+        client = Client(connection_string=options.hvr_connect_string, verify_ssl=options.verify_ssl)
+    else:
+        raise Exception("No connection string was supplied.")  
+    
+    if not options.verify_ssl:
+        requests.packages.urllib3.disable_warnings()
+
     conn = hive_connect(host=options.hive_host, port=options.hive_port, user=options.hive_user, database=options.database)
     LOGGER.debug(f"Connected to Hive at {options.hive_host}:{options.hive_port}, database: {options.database} as user: {options.hive_user}")
     cur  = conn.cursor()

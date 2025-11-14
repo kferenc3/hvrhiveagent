@@ -84,10 +84,10 @@ The agent never stores hub credentials in plain text. Instead it expects an RSA 
 Use the helper script to encrypt the value for `HVR_HIVEAGENT_HVRCONNECT` before storing it in the environment where the agent runs.
 
 ```bash
-uv run python hvr_pwd_encrypt.py "https://hub:4341 hvrhub hubuser pwd mypassword" \
+uv run python hvr_pwd_encrypt.py "https://hub:4341 hubuser pwd mypassword" \
     /etc/hvr/keys/hvrencrypt.pem /etc/hvr/keys/hvrencrypt_pub.pem
 ```
-- The command above encrypts the string `<uri> <hubname> <username> pwd <password>` using the public key. Wrap the entire string in quotes when it contains spaces.
+- The command above encrypts the string `<uri> <username> pwd <password>` using the public key. Wrap the entire string in quotes when it contains spaces.
 - Store the resulting base64 text in a secure secret manager or shell profile, e.g. `export HVR_HIVEAGENT_HVRCONNECT='<encrypted text>'`.
 - To decrypt a previously encrypted value (for example, to confirm the content), use the `-d` flag:
   ```bash

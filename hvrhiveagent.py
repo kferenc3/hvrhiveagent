@@ -29,8 +29,8 @@
 #           2 - Detailed debug level tracing
 #
 #     HVR_HIVEAGENT_HVRCONNECT (mandatory)
-#        The connection string to the HVR hub in the following format encrypted: <uri> <hubname> <username> refr/pwd <secret>.
-#        E.g: The string with password authentication: http://localhost:4341 hvrhub hubuser pwd password. This string has to be encrypted using the hvr_pwd_encrypt.py function.
+#        The connection string to the HVR hub in the following format encrypted: <uri> <username> refr/pwd <secret>.
+#        E.g: The string with password authentication: http://localhost:4341 hubuser pwd password. This string has to be encrypted using the hvr_pwd_encrypt.py function.
 #        The resulting encrypted string should be the value of this variable
 #
 #     HVR_HIVEAGENT_VERIFYSSL (optional)
@@ -245,7 +245,6 @@ class Client:
         parsed = self.parse_connect_string()
         self.username = parsed['username']
         self.uri = parsed['uri']
-        self.hub = parsed['hub']
         self.password = parsed.get('password','')        
         self.refresh_token = parsed.get('refresh_token','')
         self.refresh_token_valid_until = parsed.get('refresh_token_valid_until', 0)
@@ -293,7 +292,7 @@ class Client:
                         data=json.dumps(
                             {
                                 "username": self.username,
-                                "password": self.password,
+                                "password": self.pwd_en_de_crypt(self.password, 'decrypt'),
                                 "refresh": "token",
                             }
                         ),
@@ -307,7 +306,7 @@ class Client:
                         rq.json()["expires_in"] - 60
                     )
                     # Store the new refresh token encrypted
-                    self.refresh_token = self.pwd_en_de_crypt(rq.json()["refresh_token"],'encrpyt')
+                    self.refresh_token = self.pwd_en_de_crypt(rq.json()["refresh_token"],'encrypt')
                     # Force renew 1 day before expiry
                     self.refresh_token_valid_until = time.time() + 604800 - (24 * 60 * 60)
                     return self.bearer_token
@@ -353,10 +352,10 @@ class Client:
         for arg in args:
             if arg[0] == "'":
                 arg = arg[1:-1]
-        if len(args) != 5:
-            raise ValueError("Expecting HVR connection in the form '<uri> <hubname> <username> refr/pwd <secret>'")
-        uri, hub, username, secret_type, secret = args
-        result = {"uri": uri.lstrip("-R"), "hub": hub, "username": username}
+        if len(args) != 4:
+            raise ValueError("Expecting HVR connection in the form '<uri> <username> refr/pwd <secret>'")
+        uri, username, secret_type, secret = args
+        result = {"uri": uri.lstrip("-R"), "username": username}
         if secret_type == "pwd":
             result["password"] = self.pwd_en_de_crypt(secret, "encrypt")
         elif secret_type == "refr":
@@ -418,6 +417,7 @@ def process_args(argv) -> Options:
     options.hvr_home   = os.getenv('HVR_HOME', '')
     options.hvr_config = os.getenv('HVR_CONFIG', '')
     options.hvr_tmp    = os.getenv('HVR_TMP', '/tmp')
+    options.hub        = os.getenv('HVR_HUB', '')
     options.files      = os.getenv('HVR_FILE_NAMES', '').split(':')
     options.tables     = os.getenv('HVR_TBL_NAMES', '').split(':')
     options.columns    = os.getenv('HVR_COL_NAMES', '').split(':')

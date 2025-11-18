@@ -104,6 +104,7 @@ The agent consumes several environment variables. Set them in the HVR agent defi
 | `HVR_HIVEAGENT_VERIFYSSL` | No | `1` (default) verifies HTTPS certificates when calling the hub; set `0` only for testing. |
 | `HVR_HIVEAGENT_STAGINGDB` | Yes | HDFS location the database can access, e.g. `hdfs://hostname:port/path`. |
 | `HVR_HIVEAGENT_DISTKEYS` | No | `tbl:key1,key2;tbl2:key` pairs describing distribution keys. |
+| `HVR_HIVEAGENT_HIVECONNECT` | Yes | Base64 text returned by `hvr_pwd_encrypt.py`. Decrypts to `host port database username [password]` where password is optional. Host should be zookeper if the service discovery is zookeeper |
 | `HIVE_HOST` / `HIVE_PORT` / `HIVE_DB` / `HIVE_USER` | Yes | HiveServer2 connection parameters. |
 | `HDFS_HOST` / `HDFS_PORT` | Yes | Hadoop NameNode host and port for `pyarrow.fs.HadoopFileSystem`. |
 | `HVR_HIVEAGENT_TRACE` | No | `0` (default) for info logs, `1` for warnings, `2` for debug traces. |

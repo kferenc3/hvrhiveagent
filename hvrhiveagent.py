@@ -45,17 +45,10 @@
 #         Key-pair values of distribution keys for each table. Tables are separated by ';', keys by ','
 #         E.g.: tbl2:key1,key2;tbl2:key1,key2,key3
 #
-#     HIVE_HOST (mandatory)
-#        Hostname or IP address of the HIVE database
-#
-#     HIVE_DB (mandatory)
-#        Name of the HIVE DB
-#
-#     HIVE_USER (mandatory)
-#        User for operations in HIVE
-# 
-#     HIVE_PORT (mandatory)
-#        Hive database port
+#     HVR_HIVEAGENT_HIVECONNECT
+#        Base64 text returned by `hvr_pwd_encrypt.py`. 
+#        Decrypts to `host port database username [password]` where password is optional. 
+#        Host should be `zookeper`` if the service discovery is zookeeper
 # 
 #     HDFS_HOST (mandatory)
 #       Hostname or IP address of the HDFS location
@@ -134,11 +127,8 @@ class RefreshOptions:
 
 class Connections:
     hvr6 = None
-    odbc = None
-    cursor = None
-    s3_client = None
-    s3_resource = None
-    azstore_service = None
+    hive = None
+    hdfs = None
 
 class Options:
     hvr_home = ''
@@ -146,18 +136,16 @@ class Options:
     hvr_tmp = '/tmp'
     hvr_connect_string = ''
     hub = ''
-    hub_user = ''
-    hub_pwd = ''
-    hub_uri = ''
     hvr_opts = []
     mode = ''
     channel = ''
     location = ''
     trace = 0
-    database = None
-    hive_host = ''
-    hive_port = 10000
-    hive_user = ''
+    hive_connect_string = ''
+    # database = None
+    # hive_host = ''
+    # hive_port = 10000
+    # hive_user = ''
     hdfs_host = ''
     hdfs_port = 9000
     staging_hvr = ''
@@ -224,20 +212,41 @@ class Options:
     #unmanaged_burst = False
     #use_wasb = False
 
-#TODO BaseClient implementation so Hive and HDFS connection can also use pwd encryption
-# class BaseClient:
-#     def __init__(self, connection_string: str | None = None):
-#         self.connection_string = connection_string
-#         if connection_string:
-#             self.parse_connect_string()
+class BaseClient:
+    def __init__(self, connection_string: Tuple[str, None] = None):
+        self.connection_string = connection_string
+        if connection_string:
+            self.parse_connect_string()
     
-#     def parse_connect_sting():
-#         raise NotImplementedError
+    def parse_connect_string(self):
+        raise NotImplementedError
     
-#     def pwd_en_de_crypt():
-#         raise NotImplementedError
+    def pwd_en_de_crypt(self, msg, mode):
+        #TODO proper error handling
+        privloc = os.environ.get('HVR_ENCRYPT_PRIVKEY')
+        publoc = os.environ.get('HVR_ENCRYPT_PUBKEY')
+        if mode == 'encrypt':
+            with open(publoc, mode='rb') as pubfile:
+                pubdat = pubfile.read()
+            public_key = serialization.load_pem_public_key(pubdat)
+            pwd = base64.b64encode(public_key.encrypt(
+                msg.encode('utf8'),
+                padding.PKCS1v15(),
+            )).decode('ascii')
+        elif mode == 'decrypt':
+            with open(privloc, mode='rb') as privfile:
+                privdat = privfile.read()
+                private_key = serialization.load_pem_private_key(
+                    privdat,
+                    password=None,
+                )
+                pwd = private_key.decrypt(
+                    base64.b64decode(msg),
+                    padding.PKCS1v15(),
+                ).decode('utf-8')
+        return pwd
 
-class Client:
+class HvrClient(BaseClient):
     
     def __init__(self, connection_string: str = None, verify_ssl: bool = True):
         self.connection_string = connection_string
@@ -250,7 +259,6 @@ class Client:
         self.refresh_token_valid_until = parsed.get('refresh_token_valid_until', 0)
         self.bearer_token = None
         self.bearer_token_valid_until = 0
-        
 
     def login(self):
         self.login_token()
@@ -365,38 +373,86 @@ class Client:
             raise ValueError(f"Secret type must be 'pwd' or 'refr'. Found {arg[3]}")
         return result
 
-    def pwd_en_de_crypt(self, msg, mode):
-        #TODO proper error handling
-        privloc = os.environ.get('HVR_ENCRYPT_PRIVKEY')
-        publoc = os.environ.get('HVR_ENCRYPT_PUBKEY')
-        if mode == 'encrypt':
-            with open(publoc, mode='rb') as pubfile:
-                pubdat = pubfile.read()
-            public_key = serialization.load_pem_public_key(pubdat)
-            pwd = base64.b64encode(public_key.encrypt(
-                msg.encode('utf8'),
-                padding.PKCS1v15(),
-            )).decode('ascii')
-        elif mode == 'decrypt':
-            with open(privloc, mode='rb') as privfile:
-                privdat = privfile.read()
-                private_key = serialization.load_pem_private_key(
-                    privdat,
-                    password=None,
-                )
-                pwd = private_key.decrypt(
-                    base64.b64decode(msg),
-                    padding.PKCS1v15(),
-                ).decode('utf-8')
-        return pwd
+class HiveClient(BaseClient):
+    # hive.Connection(host=host, port=port, username=user, database=database)
+    def __init__(self, connection_string: Tuple[str,None] = None):
+        self.connection_string = connection_string
+        parsed = self.parse_connect_string()
+        self.username = parsed['username']
+        self.host = parsed['host']
+        self.port = parsed['port']
+        self.database = parsed['database']
+        self.password = parsed.get('password','')
+        self.connection = self.init_connection()
+        self.cursor = self.connection.cursor()
+
+    def init_connection(self):
+        if self.password:
+            pass
+        else:
+            return hive.Connection(host=self.host, port=self.port, username=self.username, database=self.database)
+        
+    def close_connection(self):
+        self.cursor.close()
+        self.connection.close()
+
+    def parse_connect_string(self) -> dict:
+        hive_connect = self.pwd_en_de_crypt(self.connection_string, 'decrypt')
+        if hive_connect == '':
+            raise ValueError("Invalid connection string")
+        args = hive_connect.strip().split(' ')
+        for a in range(0, len(args)):
+            if args[a].startswith("'"):
+                astr = args[a]
+                args[a] = astr[1:-1]
+        for arg in args:
+            if arg[0] == "'":
+                arg = arg[1:-1]
+        # if len(args) != 4:
+            # raise ValueError("Expecting HVR connection in the form '<uri> <username> refr/pwd <secret>'")
+        host, port, database, username = args
+        result = {"port": port, "database": database, "username": username}
+        if host == "zookeeper":
+            pass
+            # To be implemented
+        else:
+            result["host"] = host
+        try:
+            result["password"] = self.pwd_en_de_crypt(args[4],'encrypt')
+        except IndexError:
+            LOGGER.debug("No password provided. Continuing with passwordless connection")
+        return result
+    
+    # For future reference - using zookeeper in the connection
+    # https://stackoverflow.com/questions/73326588/how-to-query-hive-from-python-connecting-using-zookeeper
+    # import random
+    # from kazoo.client import KazooClient
+    # zk = KazooClient(hosts='vrt1554.xxx.net:2181,vrt1552.xxx.net:2181,vrt1558.xxx.net:2181', read_only=True)
+    # zk.start()
+    # servers = [hiveserver2.split(';')[0].split('=')[1].split(':') 
+    #         for hiveserver2 
+    #         in zk.get_children(path='hiveserver2')]
+    # hive_host, hive_port = random.choice(servers)
+    # zk.stop()
+    # print(hive_host, hive_port)
+
+class HdfsClient(BaseClient):
+    def __init__(self, connection_string: Tuple[str,None] = None):
+        self.connection_string = connection_string
+        parsed = self.parse_connect_string()
+        self.hdfs = self.connect_to_hdfs()
+
+    def parse_connect_string(self):
+        pass
+    
+    def connect_to_hdfs(self):
+        pass
 
 def hdfs_connect(host, port, user):
     hdfs = fs.HadoopFileSystem(host=host, port=port, user=user)
+    # In case Kerberos authentication:
+    # fs.HadoopFileSystem(host=host, port=port, user=user, kerb_ticket=None)
     return hdfs
-
-def hive_connect(host, port, user, database):
-    conn = hive.Connection(host=host, port=port, username=user, database=database)
-    return conn
 
 def process_args(argv) -> Options:
     options = Options()
@@ -421,10 +477,10 @@ def process_args(argv) -> Options:
     options.files      = os.getenv('HVR_FILE_NAMES', '').split(':')
     options.tables     = os.getenv('HVR_TBL_NAMES', '').split(':')
     options.columns    = os.getenv('HVR_COL_NAMES', '').split(':')
-    options.database   = os.getenv('HIVE_DB', '')
-    options.hive_host  = os.getenv('HIVE_HOST', '')
-    options.hive_port  = int(os.getenv('HIVE_PORT', '10000'))
-    options.hive_user  = os.getenv('HIVE_USER', '')
+    # options.database   = os.getenv('HIVE_DB', '')
+    # options.hive_host  = os.getenv('HIVE_HOST', '')
+    # options.hive_port  = int(os.getenv('HIVE_PORT', '10000'))
+    # options.hive_user  = os.getenv('HIVE_USER', '')
     options.hdfs_host  = os.getenv('HDFS_HOST', '')
     options.hdfs_port  = int(os.getenv('HDFS_PORT', '9000'))
     options.trace = int(os.getenv('HVR_HIVEAGENT_TRACE', '0'))
@@ -432,16 +488,26 @@ def process_args(argv) -> Options:
     options.staging_db  = os.getenv('HVR_HIVEAGENT_STAGINGDB', '')
     options.distribution_keys = os.getenv('HVR_HIVEAGENT_DISTKEYS', '')
     options.hvr_connect_string = os.getenv('HVR_HIVEAGENT_HVRCONNECT', '')
+    options.hive_connect_string = os.getenv('HVR_HIVEAGENT_HIVECONNECT', '')
     options.verify_ssl = False if int(os.getenv('HVR_HIVEAGENT_VERIFYSSL', '1')) == 0 else True 
     if options.trace < 0 or options.trace > 2:
         options.trace = 0
         LOGGER.info("Invalid HVR_HIVEAGENT_TRACE value, using 0 (no tracing)")
     LOGGER.setLevel(LOG_LEVELS.get(options.trace, "DEBUG"))
-    #options.connections.hvr6 = initialize_hvr_connect()
+
+    if options.hvr_connect_string:
+        options.connections.hvr6 = HvrClient(connection_string=options.hvr_connect_string, verify_ssl=options.verify_ssl)
+    else:
+        raise Exception("No HVR connection string was supplied.")
+    if options.hive_connect_string:
+        options.connections.hive = HiveClient(options.hive_connect_string)
+    
+    if not options.verify_ssl:
+        requests.packages.urllib3.disable_warnings()
 
     return options
 
-def create_table(tbl: str, client: Client, burst: bool = False, internal: bool = False) -> Tuple[Dict[str, str], str, str]:
+def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Tuple[Dict[str, str], str, str]:
     if not internal and not burst:
         suffix = "__x"
     elif internal and not burst:
@@ -454,12 +520,12 @@ def create_table(tbl: str, client: Client, burst: bool = False, internal: bool =
     crt_start = "EXTERNAL " if not internal else ""
     crt_stmt = f"CREATE {crt_start}TABLE {tbl_name} (\n"
     if not internal:
-        col_dict = generate_column_dict(tbl, 'external', client, burst)
+        col_dict = generate_column_dict(tbl, 'external', burst)
         crt_end = ")\nROW FORMAT SERDE \n 'org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe'\nWITH SERDEPROPERTIES ("
-        serde_props, tbl_props = get_csv_format(client)
+        serde_props, tbl_props = get_csv_format()
         crt_end += f"\n  {serde_props})\nSTORED AS TEXTFILE LOCATION '{options.staging_db}/{tbl}/'\nTBLPROPERTIES (\n    {tbl_props})"
     else:
-        col_dict = generate_column_dict(tbl, 'internal', client, burst)
+        col_dict = generate_column_dict(tbl, 'internal', burst)
         if options.distribution_keys != '':
             dist_keys = ''
             dist_key_list = options.distribution_keys.split(';')
@@ -491,7 +557,7 @@ def insert_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
     
     return insert_stmt
 
-def get_csv_format(client):
+def get_csv_format():
 
     default_separator = ","
     default_lineterminator = "\\n"
@@ -504,7 +570,7 @@ def get_csv_format(client):
         "\r\n": "\\r\\n",
         "\\N": "\\\\" * 2 + "N",
     }
-    resp = client.get(
+    resp = options.connections.hvr6.get(
         "/api/latest/hubs/{hub}/definition/channels/{channel}/actions".format(
             hub=options.hub, channel=options.channel), 
             {"action_type": "FileFormat"}, {}, None, True
@@ -542,9 +608,9 @@ def get_csv_format(client):
 
     return serde_props, tbl_props
 
-def generate_column_dict(tbl_name: str, type: str, client: Client, burst: bool = False) -> dict:
+def generate_column_dict(tbl_name: str, type: str, burst: bool = False) -> dict:
     column_dict = {}
-    resp = client.get(
+    resp = options.connections.hvr6.get(
         "/api/latest/hubs/{hub}/definition/channels/{channel}/tables/{table}/cols".format(
             hub=options.hub, channel=options.channel, table=tbl_name), 
             {}, {}, None, True
@@ -617,7 +683,7 @@ def archive_files(tbl):
     hdfs = hdfs_connect(
         options.hdfs_host,
         options.hdfs_port,
-        options.hive_user
+        options.connections.hive.username
     )
 
     parsed_root = parse.urlparse(options.staging_hvr)
@@ -660,19 +726,19 @@ def archive_files(tbl):
             LOGGER.debug("Archiving %s to %s", src_path, dest_path)
             hdfs.move(src_path, dest_path)
 
-def table_exists(cur, database, table_name):
-    cur.execute(f"SHOW TABLES in `{database}` LIKE '{table_name}'")
-    return cur.fetchone() is not None
+def table_exists(database, table_name):
+    options.connections.hive.cursor.execute(f"SHOW TABLES in `{database}` LIKE '{table_name}'")
+    return options.connections.hive.cursor.fetchone() is not None
 
-def describe_table(cur, database, table_name):
-    cur.execute(f"DESCRIBE `{database}`.`{table_name}`")
+def describe_table(database, table_name):
+    options.connections.hive.cursor.execute(f"DESCRIBE `{database}`.`{table_name}`")
     cols = {}
-    for name, data_type, *_ in cur.fetchall():
+    for name, data_type, *_ in options.connections.hive.cursor.fetchall():
         if name and name != "# col_name":
             cols[name] = data_type
     return cols
 
-def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict, cur: hive.Connection.cursor):
+def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
     '''
     DELETE 
     {  0, 'd', "del",         "delete" },
@@ -704,106 +770,98 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict, cur: 
     merge_cols = f""
     for i, col in enumerate(cols_for_insert):
         merge_cols+= f"bas_.`{col}` = bur_.`{col}` AND "
-    cur.execute(f"SELECT COUNT(*) FROM {options.database}.`{src_tbl}` WHERE `hvr_change_op` in (0, 10, 20, 30)")
-    dels = cur.fetchone()[0]
-    cur.execute(f"SELECT COUNT(*) FROM {options.database}.`{src_tbl}` WHERE `hvr_change_op` in (3, 4, 13)")
-    bef_upd = cur.fetchone()[0]
-    cur.execute(f"SELECT COUNT(*) FROM {options.database}.`{src_tbl}` WHERE `hvr_change_op` in (1, 21, 11, 31, 41, 51)")
-    ins = cur.fetchone()[0]
-    cur.execute(f"SELECT COUNT(*) FROM {options.database}.`{src_tbl}` WHERE `hvr_change_op` in (2, 22, 12, 32, 42, 52)")
-    aft_upd = cur.fetchone()[0]
-    cur.execute(f"SELECT COUNT(*) FROM {options.database}.`{src_tbl}` WHERE `hvr_change_op`=5")
-    truncates = cur.fetchone()[0]
+    options.connections.hive.cursor.execute(f"SELECT COUNT(*) FROM {options.connections.hive.database}.`{src_tbl}` WHERE `hvr_change_op` in (0, 10, 20, 30)")
+    dels = options.connections.hive.cursor.fetchone()[0]
+    options.connections.hive.cursor.execute(f"SELECT COUNT(*) FROM {options.connections.hive.database}.`{src_tbl}` WHERE `hvr_change_op` in (3, 4, 13)")
+    bef_upd = options.connections.hive.cursor.fetchone()[0]
+    options.connections.hive.cursor.execute(f"SELECT COUNT(*) FROM {options.connections.hive.database}.`{src_tbl}` WHERE `hvr_change_op` in (1, 21, 11, 31, 41, 51)")
+    ins = options.connections.hive.cursor.fetchone()[0]
+    options.connections.hive.cursor.execute(f"SELECT COUNT(*) FROM {options.connections.hive.database}.`{src_tbl}` WHERE `hvr_change_op` in (2, 22, 12, 32, 42, 52)")
+    aft_upd = options.connections.hive.cursor.fetchone()[0]
+    options.connections.hive.cursor.execute(f"SELECT COUNT(*) FROM {options.connections.hive.database}.`{src_tbl}` WHERE `hvr_change_op`=5")
+    truncates = options.connections.hive.cursor.fetchone()[0]
 
     #Temporary - Most likely this is not needed on a properly configured HIVE db
-    cur.execute("SET hive.auto.convert.join=false")
-    cur.execute("SET hive.auto.convert.join.noconditionaltask=false")
+    options.connections.hive.cursor.execute("SET hive.auto.convert.join=false")
+    options.connections.hive.cursor.execute("SET hive.auto.convert.join.noconditionaltask=false")
 
-    cur.execute(f"MERGE INTO {tgt_tbl} AS bas_ USING `{src_tbl}` AS bur_ ON ( {merge_cols}bur_.`hvr_change_op` in (0,3,4,10,13,20,30)) WHEN MATCHED THEN DELETE")
+    options.connections.hive.cursor.execute(f"MERGE INTO {tgt_tbl} AS bas_ USING `{src_tbl}` AS bur_ ON ( {merge_cols}bur_.`hvr_change_op` in (0,3,4,10,13,20,30)) WHEN MATCHED THEN DELETE")
     LOGGER.info(f"Integrated {dels+bef_upd} delete(s) for the table `{tgt_tbl}` ({dels} delete(s) and {bef_upd} before update(s))")
-    cur.execute(f"INSERT INTO {tgt_tbl} SELECT {', '.join(cols_for_insert)} FROM `{src_tbl}` WHERE `hvr_change_op` in (1, 21, 11, 31, 41, 51, 2, 22, 12, 32, 42, 52)")
+    options.connections.hive.cursor.execute(f"INSERT INTO {tgt_tbl} SELECT {', '.join(cols_for_insert)} FROM `{src_tbl}` WHERE `hvr_change_op` in (1, 21, 11, 31, 41, 51, 2, 22, 12, 32, 42, 52)")
     LOGGER.info(f"Integrated {ins+aft_upd} insert(s) for the table `{tgt_tbl}` ({ins} insert(s) and {aft_upd} after update(s))")
     if truncates > 0:
-        cur.execute(f"TRUNCATE TABLE `{tgt_tbl}`")
+        options.connections.hive.cursor.execute(f"TRUNCATE TABLE `{tgt_tbl}`")
         LOGGER.info(f"Integrated {truncates} truncate for the table `{tgt_tbl}`.")
     
-    cur.execute(f"TRUNCATE TABLE `{src_tbl}`")
+    options.connections.hive.cursor.execute(f"TRUNCATE TABLE `{src_tbl}`")
     LOGGER.debug(f"Truncated burst table `{src_tbl}`")
 
-def drop_and_recreate(cur, tbls: List[str], create_stmts: List[str]):
+def drop_and_recreate(tbls: List[str], create_stmts: List[str]):
     for t in tbls:
         ext_int = 'external' if t.endswith('__x') or t.endswith('__bx') else 'internal' 
         LOGGER.info(f"Dropping {ext_int} table {t} if exists")
-        cur.execute(f'''DROP TABLE IF EXISTS `{options.database}`.`{t}`''')
+        options.connections.hive.cursor.execute(f'''DROP TABLE IF EXISTS `{options.connections.hive.database}`.`{t}`''')
         LOGGER.debug(f"Dropped table {t}")
         LOGGER.info(f"Creating {ext_int} table for {t}")
         LOGGER.debug(f"Create statement:\n{create_stmts[tbls.index(t)]}")
-        cur.execute(create_stmts[tbls.index(t)])
+        options.connections.hive.cursor.execute(create_stmts[tbls.index(t)])
         LOGGER.info(f"Created {ext_int} table {t}")
     
-def compare_definition(cur, tbls: List[str], create_stmts: List[str], col_dicts: List[str]):
+def compare_definition(tbls: List[str], create_stmts: List[str], col_dicts: List[str]):
     for t in tbls:
-        if table_exists(cur, options.database, t):
-            db_cols = describe_table(cur, options.database, t)
+        if table_exists(options.connections.hive.database, t):
+            db_cols = describe_table(options.connections.hive.database, t)
             for col, dtype in db_cols.items():
                 if col in col_dicts[tbls.index(t)].keys():
                     if dtype == col_dicts[tbls.index(t)][col]:
                         continue
                     else:
                         LOGGER.info(f"Table {t} has to be dropped an recreated due to data type mismatch")
-                        drop_and_recreate(cur, [t], [create_stmts[tbls.index(t)]])
+                        drop_and_recreate([t], [create_stmts[tbls.index(t)]])
                 else:
                     LOGGER.info(f"Table {t} has to be dropped an recreated due to column mismatch")
-                    drop_and_recreate(cur, [t], [create_stmts[tbls.index(t)]])
+                    drop_and_recreate([t], [create_stmts[tbls.index(t)]])
         else:
             LOGGER.info(f"Table {t} does not exist")
             LOGGER.debug(f"Create statement:\n{create_stmts[tbls.index(t)]}")
-            cur.execute(create_stmts[tbls.index(t)])
+            options.connections.hive.cursor.execute(create_stmts[tbls.index(t)])
             LOGGER.info(f"Created table {t}")
 
-def process_table(tbl, cur, client, refr: bool = False, recreate: bool = False):
+def process_table(tbl, refr: bool = False, recreate: bool = False):
     if refr:
-        column_dict_ext, ext_tbl_nm, create_stmt_ext = create_table(tbl, client, burst=False, internal=False)
-        column_dict_int, int_tbl_nm, create_stmt_int = create_table(tbl, client, burst=False, internal=True)
+        column_dict_ext, ext_tbl_nm, create_stmt_ext = create_table(tbl, burst=False, internal=False)
+        column_dict_int, int_tbl_nm, create_stmt_int = create_table(tbl, burst=False, internal=True)
         if recreate:
             LOGGER.info(f"Agent was called with option `-r`. Table `{tbl}` will be dropped and recreated.")
-            drop_and_recreate(cur, [ext_tbl_nm, int_tbl_nm], [create_stmt_ext, create_stmt_int])
+            drop_and_recreate([ext_tbl_nm, int_tbl_nm], [create_stmt_ext, create_stmt_int])
         else:
-            compare_definition(cur, [ext_tbl_nm, int_tbl_nm], [create_stmt_ext, create_stmt_int], [column_dict_ext, column_dict_int])
+            compare_definition([ext_tbl_nm, int_tbl_nm], [create_stmt_ext, create_stmt_int], [column_dict_ext, column_dict_int])
     else:
-        column_dict_ext, ext_tbl_nm, create_stmt_ext = create_table(tbl, client, burst=True, internal=False)
-        column_dict_int, int_tbl_nm, create_stmt_int = create_table(tbl, client, burst=True, internal=True)
-        compare_definition(cur, [ext_tbl_nm, int_tbl_nm], [create_stmt_ext, create_stmt_int], [column_dict_ext, column_dict_int])
+        column_dict_ext, ext_tbl_nm, create_stmt_ext = create_table(tbl, burst=True, internal=False)
+        column_dict_int, int_tbl_nm, create_stmt_int = create_table(tbl, burst=True, internal=True)
+        compare_definition([ext_tbl_nm, int_tbl_nm], [create_stmt_ext, create_stmt_int], [column_dict_ext, column_dict_int])
 
-    cur.execute(insert_data(ext_tbl_nm, int_tbl_nm, column_dict_ext, column_dict_int))
+    options.connections.hive.cursor.execute(insert_data(ext_tbl_nm, int_tbl_nm, column_dict_ext, column_dict_int))
     LOGGER.info(f"Data inserted into '{int_tbl_nm}'")
     if not refr:
         LOGGER.info(f"Merging data from {int_tbl_nm} into {tbl}")
-        if not table_exists(cur, options.database, tbl):
+        if not table_exists(options.connections.hive.database, tbl):
             raise ValueError(f"Target base table {tbl} doesn't exist.")
-        base_cols = describe_table(cur, options.database, tbl)
-        merge_data(int_tbl_nm, tbl, column_dict_int, base_cols, cur)
+        base_cols = describe_table(options.connections.hive.database, tbl)
+        merge_data(int_tbl_nm, tbl, column_dict_int, base_cols)
     LOGGER.info(f"Archiving files on HDFS")
     archive_files(tbl)
 
 def main():
-
-    if options.hvr_connect_string:
-        client = Client(connection_string=options.hvr_connect_string, verify_ssl=options.verify_ssl)
-    else:
-        raise Exception("No connection string was supplied.")  
     
-    if not options.verify_ssl:
-        requests.packages.urllib3.disable_warnings()
-
-    conn = hive_connect(host=options.hive_host, port=options.hive_port, user=options.hive_user, database=options.database)
-    LOGGER.debug(f"Connected to Hive at {options.hive_host}:{options.hive_port}, database: {options.database} as user: {options.hive_user}")
-    cur  = conn.cursor()
+    # conn = hive_connect(host=options.hive_host, port=options.hive_port, user=options.hive_user, database=options.database)
+    # LOGGER.debug(f"Connected to Hive at {options.hive_host}:{options.hive_port}, database: {options.database} as user: {options.hive_user}")
+    # cur  = conn.cursor()
     # These set of statements are ran by HVR 5 as well when creating ACID tables. If these are already turned on we can skip, but leave this here in case we need it.
-    # cur.execute('''SET hive.support.concurrency=true''')
-    # cur.execute('''SET hive.exec.dynamic.partition.mode=nonstrict''')
-    # cur.execute('''SET hive.txn.manager=org.apache.hadoop.hive.ql.lockmgr.DbTxnManager''')
-    # cur.execute('''SET hive.lazysimple.extended_boolean_literal=true''')
+    # options.connections.hive.cursor.execute('''SET hive.support.concurrency=true''')
+    # options.connections.hive.cursor.execute('''SET hive.exec.dynamic.partition.mode=nonstrict''')
+    # options.connections.hive.cursor.execute('''SET hive.txn.manager=org.apache.hadoop.hive.ql.lockmgr.DbTxnManager''')
+    # options.connections.hive.cursor.execute('''SET hive.lazysimple.extended_boolean_literal=true''')
     try:
         if options.mode not in ['refr_write_end', 'integ_end']:
             return
@@ -823,16 +881,17 @@ def main():
                 LOGGER.info("Refresh cycle to HDFS completed")
                 for tbl in tbls:
                     LOGGER.info(f"Processing table: {tbl}")
-                    process_table(tbl,cur,client,refr=True, recreate=options.recreate_tables_on_refresh)
+                    process_table(tbl, refr=True, recreate=options.recreate_tables_on_refresh)
 
             if options.mode == 'integ_end':
                 LOGGER.info("Integrate cycle to HDFS completed")
                 for tbl in tbls:
                     LOGGER.info(f"Processing table: {tbl}")
-                    process_table(tbl, cur, client, refr=False)
+                    process_table(tbl, refr=False)
     finally:
-        cur.close()
-        conn.close()
+        options.connections.hive.close_connection()
+        # cur.close()
+        # conn.close()
     
 if __name__ == "__main__":
     options = process_args(sys.argv)

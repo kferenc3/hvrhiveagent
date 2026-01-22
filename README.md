@@ -80,8 +80,8 @@ The agent never stores hub credentials in plain text. Instead it expects an RSA 
    The private key must be readable only by the agent user (`chmod 600`) to prevent leaking hub credentials. The public key can be world-readable if needed but should remain outside of public repositories.
 4. **Back up the keys** securely—if they are lost, encrypted HVR credentials cannot be recovered.
 
-## Encrypting hub credentials with `hvr_pwd_encrypt.py`
-Use the helper script to encrypt the value for `HVR_HIVEAGENT_HVRCONNECT` before storing it in the environment where the agent runs.
+## Encrypting hub and database credentials with `hvr_pwd_encrypt.py`
+Use the helper script to encrypt the value for `HVR_HIVEAGENT_HVRCONNECT` and `HVR_HIVEAGENT_HIVECONNECT` before storing it in the environment where the agent runs.
 
 ```bash
 uv run python hvr_pwd_encrypt.py "https://hub:4341 hubuser pwd mypassword" \
@@ -94,9 +94,14 @@ uv run python hvr_pwd_encrypt.py "https://hub:4341 hubuser pwd mypassword" \
   uv run python hvr_pwd_encrypt.py -d '<encrypted text>' \
       /etc/hvr/keys/hvrencrypt.pem /etc/hvr/keys/hvrencrypt_pub.pem
   ```
+For `HVR_HIVEAGENT_HIVECONNECT` the format should be `host port database username password`. In case of zookeper as the service discovery mode, the host should be `zookeper` in the string.
+  ```bash
+  uv run python hvr_pwd_encrypt.py "host port database username password" \
+     /etc/hvr/keys/hvrencrypt.pem /etc/hvr/keys/hvrencrypt_pub.pem
+  ``` 
 
 ## Runtime configuration
-The agent consumes several environment variables. Set them in the HVR agent definition or before running the script manually:
+The agent consumes several environment variables. Set them in the HVR channel definition or before running the script manually:
 
 | Variable | Required | Description |
 | --- | --- | --- |
@@ -105,7 +110,7 @@ The agent consumes several environment variables. Set them in the HVR agent defi
 | `HVR_HIVEAGENT_STAGINGDB` | Yes | HDFS location the database can access, e.g. `hdfs://hostname:port/path`. |
 | `HVR_HIVEAGENT_DISTKEYS` | No | `tbl:key1,key2;tbl2:key` pairs describing distribution keys. |
 | `HVR_HIVEAGENT_HIVECONNECT` | Yes | Base64 text returned by `hvr_pwd_encrypt.py`. Decrypts to `host port database username [password]` where password is optional. Host should be zookeper if the service discovery is zookeeper |
-| `HIVE_HOST` / `HIVE_PORT` / `HIVE_DB` / `HIVE_USER` | Yes | HiveServer2 connection parameters. |
+| `HVR_HIVEAGENT_ZOOKEEPER` | No | Only mandatory if the host provided in the hive connection string is zookeeper. The value is a comma separated list of host:port entries |
 | `HDFS_HOST` / `HDFS_PORT` | Yes | Hadoop NameNode host and port for `pyarrow.fs.HadoopFileSystem`. |
 | `HVR_HIVEAGENT_TRACE` | No | `0` (default) for info logs, `1` for warnings, `2` for debug traces. |
 | `HVR_ENCRYPT_PRIVKEY` / `HVR_ENCRYPT_PUBKEY` | Yes | Absolute paths to the RSA key pair used by the agent. |

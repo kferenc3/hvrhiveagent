@@ -596,6 +596,7 @@ source = { virtual = "." }
 dependencies = [
     { name = "cryptography" },
     { name = "dotenv" },
+    { name = "kazoo" },
     { name = "pyarrow" },
     { name = "pyhive" },
     { name = "pytest" },
@@ -611,6 +612,7 @@ dependencies = [
 requires-dist = [
     { name = "cryptography", specifier = ">=46.0.3" },
     { name = "dotenv", specifier = ">=0.9.9" },
+    { name = "kazoo", specifier = ">=2.10.0" },
     { name = "pyarrow", specifier = ">=21.0.0" },
     { name = "pyhive", specifier = ">=0.7.0" },
     { name = "pytest", specifier = ">=8.4.2" },
@@ -653,6 +655,15 @@ resolution-markers = [
 sdist = { url = "https://files.pythonhosted.org/packages/72/34/14ca021ce8e5dfedc35312d08ba8bf51fdd999c576889fc2c24cb97f4f10/iniconfig-2.3.0.tar.gz", hash = "sha256:c76315c77db068650d49c5b56314774a7804df16fee4402c1f19d6d15d8c4730", size = 20503, upload-time = "2025-10-18T21:55:43.219Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/cb/b1/3846dd7f199d53cb17f49cba7e651e9ce294d8497c8c150530ed11865bb8/iniconfig-2.3.0-py3-none-any.whl", hash = "sha256:f631c04d2c48c52b84d0d0549c99ff3859c98df65b3101406327ecc7d53fbf12", size = 7484, upload-time = "2025-10-18T21:55:41.639Z" },
+]
+
+[[package]]
+name = "kazoo"
+version = "2.10.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/ff/01/75d0baf017c89de8909e4429a1865a17e45d9b787ce8084a2c55c95a79c9/kazoo-2.10.0.tar.gz", hash = "sha256:905796ae4f4c12bd4e4ae92e6e5d018439e6b56c8cfbb24825362e79b230dab1", size = 183304, upload-time = "2024-01-28T20:02:03.921Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/fc/48/6a6f6de9b6257cd1741ffb877068731a7469d13ea0e2d73c9a1daa557c59/kazoo-2.10.0-py2.py3-none-any.whl", hash = "sha256:de2d69168de432ff66b457a26c727a5bf7ff53af5806653fd1df7f04b6a5483c", size = 148873, upload-time = "2024-01-28T20:02:01.773Z" },
 ]
 
 [[package]]

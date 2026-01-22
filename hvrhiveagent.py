@@ -49,7 +49,11 @@
 #        Base64 text returned by `hvr_pwd_encrypt.py`. 
 #        Decrypts to `host port database username [password]` where password is optional. 
 #        Host should be `zookeper`` if the service discovery is zookeeper
-# 
+#
+#     HVR_HIVEAGENT_ZOOKEEPER
+#        Comma separated list of zookeeper hosts used when `zookeeper` is provided as hive host in the hivconnect string.
+#        E.g.: host1:port,host2:2181,host3:2181
+#
 #     HDFS_HOST (mandatory)
 #       Hostname or IP address of the HDFS location
 # 
@@ -90,9 +94,11 @@ import time
 import json
 import posixpath
 import getopt
+import random
 from urllib import parse
 from dotenv import load_dotenv
 from typing import Dict, List, Tuple
+from kazoo.client import KazooClient
 from cryptography.hazmat.primitives import serialization, hashes
 from cryptography.hazmat.primitives.asymmetric import padding
 
@@ -388,7 +394,7 @@ class HiveClient(BaseClient):
 
     def init_connection(self):
         if self.password:
-            pass
+            return hive.Connection(host=self.host, port=self.port, username=self.username, database=self.database, password=self.pwd_en_de_crypt(self.password,'decrypt'), )
         else:
             return hive.Connection(host=self.host, port=self.port, username=self.username, database=self.database)
         
@@ -408,13 +414,23 @@ class HiveClient(BaseClient):
         for arg in args:
             if arg[0] == "'":
                 arg = arg[1:-1]
-        # if len(args) != 4:
-            # raise ValueError("Expecting HVR connection in the form '<uri> <username> refr/pwd <secret>'")
-        host, port, database, username = args
-        result = {"port": port, "database": database, "username": username}
+        try:
+            host, port, database, username, password = args
+            result = {"port": port, "database": database, "username": username, "password": password}
+        except ValueError:
+            host, port, database, username = args
+            result = {"port": port, "database": database, "username": username}
         if host == "zookeeper":
-            pass
-            # To be implemented
+            zookeper_hosts = os.environ.get('HVR_HIVEAGENT_ZOOKEEPER', '')
+            if zookeper_hosts == '':
+                raise ValueError("Zookeeper has been added as host, but HVR_HIVEAGENT_ZOOKEEPER environment variable is not set")
+            zk = KazooClient(hosts=zookeper_hosts, read_only=True)
+            zk.start()
+            servers = [hiveserver2.split(';')[0].split('=')[1].split(':') 
+                    for hiveserver2 
+                    in zk.get_children(path='hiveserver2')]
+            self.host, self.port = random.choice(servers)
+            zk.stop()
         else:
             result["host"] = host
         try:
@@ -422,19 +438,6 @@ class HiveClient(BaseClient):
         except IndexError:
             LOGGER.debug("No password provided. Continuing with passwordless connection")
         return result
-    
-    # For future reference - using zookeeper in the connection
-    # https://stackoverflow.com/questions/73326588/how-to-query-hive-from-python-connecting-using-zookeeper
-    # import random
-    # from kazoo.client import KazooClient
-    # zk = KazooClient(hosts='vrt1554.xxx.net:2181,vrt1552.xxx.net:2181,vrt1558.xxx.net:2181', read_only=True)
-    # zk.start()
-    # servers = [hiveserver2.split(';')[0].split('=')[1].split(':') 
-    #         for hiveserver2 
-    #         in zk.get_children(path='hiveserver2')]
-    # hive_host, hive_port = random.choice(servers)
-    # zk.stop()
-    # print(hive_host, hive_port)
 
 class HdfsClient(BaseClient):
     def __init__(self, connection_string: Tuple[str,None] = None):

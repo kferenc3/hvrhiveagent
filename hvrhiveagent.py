@@ -429,7 +429,7 @@ class HiveClient(BaseClient):
             servers = [hiveserver2.split(';')[0].split('=')[1].split(':') 
                     for hiveserver2 
                     in zk.get_children(path='hiveserver2')]
-            self.host, self.port = random.choice(servers)
+            result["host"], _ = random.choice(servers)
             zk.stop()
         else:
             result["host"] = host

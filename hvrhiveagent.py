@@ -426,11 +426,18 @@ class HiveClient(BaseClient):
                 raise ValueError("Zookeeper has been added as host, but HVR_HIVEAGENT_ZOOKEEPER environment variable is not set")
             zk = KazooClient(hosts=zookeper_hosts, read_only=True)
             zk.start()
-            servers = [hiveserver2.split(';')[0].split('=')[1].split(':') 
-                    for hiveserver2 
-                    in zk.get_children(path='hiveserver2')]
-            result["host"], _ = random.choice(servers)
+            # servers = [hiveserver2.split(';')[0].split('=')[1].split(':') 
+                    # for hiveserver2 
+                    # in zk.get_children(path='hiveserver2')]
+            uris = []
+            for c in zk.get_children(path='hiveserver2'):
+                uris.extend(v for k,v in [x.split('=') for x in zk.get(path=f'hiveserver2/{c}')[0].decode('utf-8').split(';')] if k == 'hive.server2.instance.uri')
             zk.stop()
+            servers = []
+            for uri in uris:
+                parsed = parse.urlparse(uri)
+                servers.append([parsed.hostname, parsed.port])
+            result["host"], result["port"] = random.choice(servers)
         else:
             result["host"] = host
         try:

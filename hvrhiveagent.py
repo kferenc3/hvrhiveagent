@@ -389,9 +389,9 @@ class HiveClient(BaseClient):
         self.port = parsed['port']
         self.database = parsed['database']
         self.password = parsed.get('password','')
+        self.ldap_domain = 'DIBUAT.AE'
         self.connection = self.init_connection()
         self.cursor = self.connection.cursor()
-        self.ldap_domain = 'DIBUAT.AE'
     
     def _format_username(self) -> str:
         if self.ldap_domain and '@' not in self.username and '\\' not in self.username:

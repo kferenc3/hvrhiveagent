@@ -408,7 +408,7 @@ class HiveClient(BaseClient):
                 password=self.pwd_en_de_crypt(self.password,'decrypt'), 
                 auth='LDAP',
                 check_hostname=1,
-                ssl_cert='/path/to/cert.pem'
+                ssl_cert='/hvr_config/etc/cert/cm-auto-global-truststore.pem'
                 )
         else:
             return hive.Connection(host=self.host, port=self.port, username=self.username, database=self.database)

@@ -403,7 +403,7 @@ class HiveClient(BaseClient):
             return hive.Connection(
                 host=self.host, 
                 port=self.port, 
-                username=self._format_username(self.username), 
+                username=self._format_username(), 
                 database=self.database, 
                 password=self.pwd_en_de_crypt(self.password,'decrypt'), 
                 auth='LDAP',

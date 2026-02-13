@@ -391,13 +391,27 @@ class HiveClient(BaseClient):
         self.password = parsed.get('password','')
         self.connection = self.init_connection()
         self.cursor = self.connection.cursor()
-
+        self.ldap_domain = 'DIBUAT.AE'
+    
+    def _format_username(self) -> str:
+        if self.ldap_domain and '@' not in self.username and '\\' not in self.username:
+            return f"{self.username}@{self.ldap_domain}"
+        return self.username
+    
     def init_connection(self):
         if self.password:
-            return hive.Connection(host=self.host, port=self.port, username=self.username, database=self.database, password=self.pwd_en_de_crypt(self.password,'decrypt'), )
+            return hive.Connection(
+                host=self.host, 
+                port=self.port, 
+                username=self._format_username(self.username), 
+                database=self.database, 
+                password=self.pwd_en_de_crypt(self.password,'decrypt'), 
+                auth='LDAP',
+                check_hostname=1,
+                ssl_cert='/path/to/cert.pem'
+                )
         else:
             return hive.Connection(host=self.host, port=self.port, username=self.username, database=self.database)
-        
     def close_connection(self):
         self.cursor.close()
         self.connection.close()
@@ -433,10 +447,16 @@ class HiveClient(BaseClient):
             for c in zk.get_children(path='hiveserver2'):
                 uris.extend(v for k,v in [x.split('=') for x in zk.get(path=f'hiveserver2/{c}')[0].decode('utf-8').split(';')] if k == 'hive.server2.instance.uri')
             zk.stop()
+            LOGGER.info(f"Discovered HiveServer2 URIs from Zookeeper: {uris}")
             servers = []
             for uri in uris:
                 parsed = parse.urlparse(uri)
-                servers.append([parsed.hostname, parsed.port])
+                if not parsed.hostname:
+                    parsed = uri.split(':')
+                    servers.append([parsed[0], int(parsed[1])])
+                else:
+                    servers.append([parsed.hostname, parsed.port])
+            LOGGER.info(f"HiveServer2 servers from Zookeeper: {servers}")
             result["host"], result["port"] = random.choice(servers)
         else:
             result["host"] = host

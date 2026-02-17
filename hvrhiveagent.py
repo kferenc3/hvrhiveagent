@@ -397,19 +397,28 @@ class HiveClient(BaseClient):
         if self.ldap_domain and '@' not in self.username and '\\' not in self.username:
             return f"{self.username}@{self.ldap_domain}"
         return self.username
-    
+
     def init_connection(self):
+        cert_path = '/hvr_config/etc/cert/cm-auto-global-truststore.pem'
+        if not os.path.exists(cert_path):
+            raise FileNotFoundError(f"SSL cert not found: {cert_path}")
         if self.password:
-            return hive.Connection(
-                host=self.host, 
-                port=self.port, 
-                username=self._format_username(), 
-                database=self.database, 
-                password=self.pwd_en_de_crypt(self.password,'decrypt'), 
-                auth='LDAP',
-                check_hostname=1,
-                ssl_cert='/hvr_config/etc/cert/cm-auto-global-truststore.pem'
-                )
+            try:
+                return hive.Connection(
+                    host=self.host, 
+                    port=self.port, 
+                    username=self._format_username(), 
+                    database=self.database, 
+                    password=self.pwd_en_de_crypt(self.password,'decrypt'), 
+                    auth='LDAP',
+                    check_hostname=1,
+                    ssl_cert=cert_path
+                    )
+            except Exception as e:
+                LOGGER.error(f"Hive connection failed. host={self.host}, port={self.port}, "
+                         f"user={self._format_username()}, cert_exists={os.path.exists(cert_path)}")
+                LOGGER.error(f"Exception type: {type(e).__name__}, cause: {e.__cause__}")
+                raise
         else:
             return hive.Connection(host=self.host, port=self.port, username=self.username, database=self.database)
     def close_connection(self):

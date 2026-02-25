@@ -34,8 +34,9 @@
 #        The resulting encrypted string should be the value of this variable
 #
 #     HVR_HIVEAGENT_VERIFYSSL (optional)
-#        0 - False
-#        1 - True (default)
+#        0                 - False
+#        1                 - True (default)
+#        Path to CA bundle - If provided, SSL will be verified using the provided CA bundle. This allows for SSL verification even with self-signed certificates.    
 #        If not provided then it is assumed true. Used for SSL certificate verification when connecting to an HTTPS enabled hubserver
 #        
 #     HVR_HIVEAGENT_STAGINGDB (mandatory)
@@ -88,7 +89,7 @@ import sys
 import base64
 import requests
 import pyarrow.fs as fs
-from pyhive import hive
+from hiveconn import hive_connect
 import logging
 import time
 import json
@@ -97,7 +98,7 @@ import getopt
 import random
 from urllib import parse
 from dotenv import load_dotenv
-from typing import Dict, List, Tuple
+from typing import Dict, List, Tuple, Union
 from kazoo.client import KazooClient
 from cryptography.hazmat.primitives import serialization, hashes
 from cryptography.hazmat.primitives.asymmetric import padding
@@ -119,6 +120,7 @@ LOGGER.setLevel(logging.INFO)
 #############################
 
 VERSION = "0.1"
+CA_TRUSTSTORE_PATH = '/hvr/hvr6/hvr_config/etc/cert/cm-auto-global_truststore.pem'
 
 class RefreshOptions:
     '''Not used yet'''
@@ -148,10 +150,6 @@ class Options:
     location = ''
     trace = 0
     hive_connect_string = ''
-    # database = None
-    # hive_host = ''
-    # hive_port = 10000
-    # hive_user = ''
     hdfs_host = ''
     hdfs_port = 9000
     staging_hvr = ''
@@ -161,7 +159,7 @@ class Options:
     tables = []
     recreate_tables_on_refresh = False
     connections = Connections()
-    verify_ssl = True
+    verify_ssl = CA_TRUSTSTORE_PATH
     #locgroup = ''
     #agent_env = {}
     #dsn = None
@@ -254,7 +252,7 @@ class BaseClient:
 
 class HvrClient(BaseClient):
     
-    def __init__(self, connection_string: str = None, verify_ssl: bool = True):
+    def __init__(self, connection_string: str = None, verify_ssl: Union[bool, str] = CA_TRUSTSTORE_PATH):
         self.connection_string = connection_string
         self.verify_ssl = verify_ssl
         parsed = self.parse_connect_string()
@@ -399,28 +397,28 @@ class HiveClient(BaseClient):
         return self.username
 
     def init_connection(self):
-        cert_path = '/hvr_config/etc/cert/cm-auto-global-truststore.pem'
+        cert_path = CA_TRUSTSTORE_PATH
         if not os.path.exists(cert_path):
             raise FileNotFoundError(f"SSL cert not found: {cert_path}")
         if self.password:
             try:
-                return hive.Connection(
-                    host=self.host, 
-                    port=self.port, 
-                    username=self._format_username(), 
-                    database=self.database, 
-                    password=self.pwd_en_de_crypt(self.password,'decrypt'), 
+                return hive_connect(
+                    host=self.host,
+                    port=self.port,
+                    username=self._format_username(),
+                    database=self.database,
+                    password=self.pwd_en_de_crypt(self.password, 'decrypt'),
                     auth='LDAP',
-                    check_hostname=1,
-                    ssl_cert=cert_path
-                    )
+                    check_hostname=True,
+                    ssl_cert=cert_path,
+                )
             except Exception as e:
                 LOGGER.error(f"Hive connection failed. host={self.host}, port={self.port}, "
                          f"user={self._format_username()}, cert_exists={os.path.exists(cert_path)}")
                 LOGGER.error(f"Exception type: {type(e).__name__}, cause: {e.__cause__}")
                 raise
         else:
-            return hive.Connection(host=self.host, port=self.port, username=self.username, database=self.database)
+            return hive_connect(host=self.host, port=self.port, username=self.username, database=self.database)
     def close_connection(self):
         self.cursor.close()
         self.connection.close()
@@ -528,7 +526,13 @@ def process_args(argv) -> Options:
     options.distribution_keys = os.getenv('HVR_HIVEAGENT_DISTKEYS', '')
     options.hvr_connect_string = os.getenv('HVR_HIVEAGENT_HVRCONNECT', '')
     options.hive_connect_string = os.getenv('HVR_HIVEAGENT_HIVECONNECT', '')
-    options.verify_ssl = False if int(os.getenv('HVR_HIVEAGENT_VERIFYSSL', '1')) == 0 else True 
+    try:
+        options.verify_ssl = False if int(os.getenv('HVR_HIVEAGENT_VERIFYSSL', '1')) == 0 else True
+    except ValueError:
+        if os.getenv('HVR_HIVEAGENT_VERIFYSSL', '') != '':
+            options.verify_ssl = os.getenv('HVR_HIVEAGENT_VERIFYSSL')
+        else:
+            options.verify_ssl = CA_TRUSTSTORE_PATH
     if options.trace < 0 or options.trace > 2:
         options.trace = 0
         LOGGER.info("Invalid HVR_HIVEAGENT_TRACE value, using 0 (no tracing)")

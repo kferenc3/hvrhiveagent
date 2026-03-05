@@ -77,7 +77,6 @@ HVR environment variables that can be useful:
 	'HVR_LOC_STATEDIR'
 	'HVR_SCHED_PID'
 	'HVR_SCHED_SESS_TIMEO'
-	'HVR_TBL_KEYS'
 	'HVR_TBL_KEYS_BASE'
 	'HVR_TBL_NAMES'
 	'HVR_TMP'
@@ -157,6 +156,7 @@ class Options:
     distribution_keys = ''
     files = ''
     tables = []
+    table_keys = {}
     recreate_tables_on_refresh = False
     connections = Connections()
     verify_ssl = CA_TRUSTSTORE_PATH
@@ -214,7 +214,6 @@ class Options:
     #tblname_in_file_pattern = -1
     #truncate_target_on_refresh = True
     #unmanaged_burst = False
-    #use_wasb = False
 
 class BaseClient:
     def __init__(self, connection_string: Tuple[str, None] = None):
@@ -283,21 +282,20 @@ class HvrClient(BaseClient):
         if self.bearer_token_valid_until < time.time():
             try:
                 #If the bearer token expired check if there is a refresh token stored
-                if self.refresh_token:
+                if self.refresh_token and self.refresh_token_valid_until > time.time():
                     #If the refresh token is still valid use that for authentication
-                    if self.refresh_token_valid_until > time.time():
-                        rq = requests.post(
-                        self.uri + "/auth/v1/refresh",
-                        data=json.dumps(
-                            {
-                                "refresh_token": self.pwd_en_de_crypt(bytes(self.refresh_token, 'utf-8'), 'decrypt'),
-                                "refresh": "token"
-                            }
-                        ),
-                        headers=self.header_nonauth(),
-                        verify=self.verify_ssl
-                        )
-                #If the refresh token is also expired fall back to password auth
+                    rq = requests.post(
+                    self.uri + "/auth/v1/refresh",
+                    data=json.dumps(
+                        {
+                            "refresh_token": self.pwd_en_de_crypt(bytes(self.refresh_token, 'utf-8'), 'decrypt'),
+                            "refresh": "token"
+                        }
+                    ),
+                    headers=self.header_nonauth(),
+                    verify=self.verify_ssl
+                    )
+                #If the refresh token is also expired or doesn't exist, fall back to password auth
                 else:
                     rq = requests.post(
                         self.uri + "/auth/v1/password",
@@ -324,11 +322,11 @@ class HvrClient(BaseClient):
                     return self.bearer_token
                 elif rq.status_code == 403:
                     raise Exception("Refresh token invalid or expired")
+                else:
+                    raise Exception(f"Login failed with status code {rq.status_code}: {rq.text}")
 
             except Exception as e:
-                raise ConnectionError(
-                    message="Cannot login: " + str(e)
-                )
+                raise ConnectionError("Cannot login: " + str(e)) from e
 
         else:
             return self.bearer_token
@@ -345,12 +343,15 @@ class HvrClient(BaseClient):
         )
 
         if rq.ok:
+            LOGGER.debug(f"GET {path} succeeded with status code {rq.status_code}")
             if rq.text and is_json:
                 return rq.json()
             elif rq.text:
                 return rq.text
             else:
                 return None
+        else:
+            raise ConnectionError(f"GET {path} failed with status code {rq.status_code}: {rq.text}")
     
     def parse_connect_string(self) -> dict:
         hvr_connect = self.pwd_en_de_crypt(self.connection_string, 'decrypt')
@@ -374,7 +375,7 @@ class HvrClient(BaseClient):
             result["refresh_token"] = self.pwd_en_de_crypt(secret, "encrypt")
             result["refresh_token_valid_until"] = time.time() + 604800 - (24 * 60 * 60)
         else:
-            raise ValueError(f"Secret type must be 'pwd' or 'refr'. Found {arg[3]}")
+            raise ValueError(f"Secret type must be 'pwd' or 'refr'. Found {arg[2]}")
         return result
 
 class HiveClient(BaseClient):
@@ -390,11 +391,6 @@ class HiveClient(BaseClient):
         self.ldap_domain = 'DIBUAT.AE'
         self.connection = self.init_connection()
         self.cursor = self.connection.cursor()
-    
-    def _format_username(self) -> str:
-        if self.ldap_domain and '@' not in self.username and '\\' not in self.username:
-            return f"{self.username}@{self.ldap_domain}"
-        return self.username
 
     def init_connection(self):
         cert_path = CA_TRUSTSTORE_PATH
@@ -405,7 +401,7 @@ class HiveClient(BaseClient):
                 return hive_connect(
                     host=self.host,
                     port=self.port,
-                    username=self._format_username(),
+                    username=self.username,
                     database=self.database,
                     password=self.pwd_en_de_crypt(self.password, 'decrypt'),
                     auth='LDAP',
@@ -414,7 +410,7 @@ class HiveClient(BaseClient):
                 )
             except Exception as e:
                 LOGGER.error(f"Hive connection failed. host={self.host}, port={self.port}, "
-                         f"user={self._format_username()}, cert_exists={os.path.exists(cert_path)}")
+                         f"user={self.username}, cert_exists={os.path.exists(cert_path)}")
                 LOGGER.error(f"Exception type: {type(e).__name__}, cause: {e.__cause__}")
                 raise
         else:
@@ -507,20 +503,18 @@ def process_args(argv) -> Options:
             options.recreate_tables_on_refresh = True
 
     # Read HVR environment variables
+    LOGGER.debug(f"HVR_TBL_KEYS: {os.getenv('HVR_TBL_KEYS', '')}")
     options.hvr_home   = os.getenv('HVR_HOME', '')
     options.hvr_config = os.getenv('HVR_CONFIG', '')
     options.hvr_tmp    = os.getenv('HVR_TMP', '/tmp')
-    options.hub        = os.getenv('HVR_HUB', '')
+    options.hub        = os.getenv('HVR_HUB', 'hvrhub')
     options.files      = os.getenv('HVR_FILE_NAMES', '').split(':')
     options.tables     = os.getenv('HVR_TBL_NAMES', '').split(':')
+    options.table_keys = {tbl: keys.split(',') for tbl, keys in zip(options.tables, os.getenv('HVR_TBL_KEYS', '').split(':'))}
     options.columns    = os.getenv('HVR_COL_NAMES', '').split(':')
-    # options.database   = os.getenv('HIVE_DB', '')
-    # options.hive_host  = os.getenv('HIVE_HOST', '')
-    # options.hive_port  = int(os.getenv('HIVE_PORT', '10000'))
-    # options.hive_user  = os.getenv('HIVE_USER', '')
     options.hdfs_host  = os.getenv('HDFS_HOST', '')
     options.hdfs_port  = int(os.getenv('HDFS_PORT', '9000'))
-    options.trace = int(os.getenv('HVR_HIVEAGENT_TRACE', '0'))
+    options.trace      = int(os.getenv('HVR_HIVEAGENT_TRACE', '0'))
     options.staging_hvr = os.getenv('HVR_FILE_LOC', '')
     options.staging_db  = os.getenv('HVR_HIVEAGENT_STAGINGDB', '')
     options.distribution_keys = os.getenv('HVR_HIVEAGENT_DISTKEYS', '')
@@ -533,17 +527,24 @@ def process_args(argv) -> Options:
             options.verify_ssl = os.getenv('HVR_HIVEAGENT_VERIFYSSL')
         else:
             options.verify_ssl = CA_TRUSTSTORE_PATH
+            # options.verify_ssl = False # DEBUG ONLY
     if options.trace < 0 or options.trace > 2:
         options.trace = 0
         LOGGER.info("Invalid HVR_HIVEAGENT_TRACE value, using 0 (no tracing)")
     LOGGER.setLevel(LOG_LEVELS.get(options.trace, "DEBUG"))
 
+    if not options.tables or options.tables == ['']:
+        # To avoid unnecessary connections when there are no tables to process in the cycle
+        LOGGER.debug("No tables to process this cycle")
+        sys.exit(0)
     if options.hvr_connect_string:
         options.connections.hvr6 = HvrClient(connection_string=options.hvr_connect_string, verify_ssl=options.verify_ssl)
     else:
         raise Exception("No HVR connection string was supplied.")
     if options.hive_connect_string:
         options.connections.hive = HiveClient(options.hive_connect_string)
+    else:
+        raise Exception("No Hive connection string was supplied.")
     
     if not options.verify_ssl:
         requests.packages.urllib3.disable_warnings()
@@ -551,6 +552,7 @@ def process_args(argv) -> Options:
     return options
 
 def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Tuple[Dict[str, str], str, str]:
+    # TODO: __x and __bx are essentially the same. Currently the burst logic is not separated on the external layer
     if not internal and not burst:
         suffix = "__x"
     elif internal and not burst:
@@ -585,6 +587,10 @@ def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Tuple
                 LOGGER.warning(f"No distribution keys found for table {tbl}, clustering by first column")
                 first_key = list(col_dict.keys())[0]
                 crt_end = f")\nCLUSTERED BY (`{first_key}`)\n"
+        else:
+            LOGGER.warning(f"No distribution keys found for table {tbl}, clustering by first column")
+            first_key = list(col_dict.keys())[0]
+            crt_end = f")\nCLUSTERED BY (`{first_key}`)\n"
         #TODO: make number of buckets configurable - using 1 as that is the default in HVR5 as well
         crt_end += f"INTO 1 BUCKETS STORED AS ORC TBLPROPERTIES ('transactional'='true')"
     for key, val in col_dict.items():
@@ -653,6 +659,7 @@ def get_csv_format():
 
 def generate_column_dict(tbl_name: str, type: str, burst: bool = False) -> dict:
     column_dict = {}
+    LOGGER.debug(f"Calling endpoint: /api/latest/hubs/{options.hub}/definition/channels/{options.channel}/tables/{tbl_name}/cols")
     resp = options.connections.hvr6.get(
         "/api/latest/hubs/{hub}/definition/channels/{channel}/tables/{table}/cols".format(
             hub=options.hub, channel=options.channel, table=tbl_name), 
@@ -689,7 +696,7 @@ def convert_datatypes(dtype, attrs):
                 return f"decimal({precision},0)"
         else:
             return "double"
-    elif dtype == 'varchar2':
+    elif dtype in ['varchar2', 'varchar']:
         bytelen = attrs.get('bytelen', 255)
         charlen = attrs.get('charlen', None)
         length = charlen if charlen else bytelen
@@ -710,6 +717,43 @@ def convert_datatypes(dtype, attrs):
             return "char(10)"
     elif dtype.startswith('date'):
         return "timestamp"
+    elif dtype == 'smalldatetime':
+        return "timestamp"
+    elif dtype == 'ansidate':
+        return "date"
+    elif dtype == 'time (mysql)':
+        return "varchar(25)"
+    elif dtype == 'nvarchar':
+        charlen = attrs.get('charlen', 255)
+        return f"varchar({charlen})"
+    elif dtype in ['nvarchar(max)', 'varchar(max)']:
+        return "string"
+    elif dtype == 'ntext':
+        return "string"
+    elif dtype.startswith('int'):
+        return "int"
+    elif dtype == 'bigint':
+        return "bigint"
+    elif dtype == 'smallint':
+        return "smallint"
+    elif dtype == 'tinyint':
+        return "smallint"
+    elif dtype == 'bit':
+        return "boolean"
+    elif dtype == 'bit (mysql)':
+        bitlen = attrs.get('bitlen', 1)
+        return f"varchar({bitlen})"
+    elif dtype == 'numeric':
+        precision = attrs.get('precision', None)
+        scale = attrs.get('scale', None)
+        if scale and precision:
+            return f"decimal({precision},{scale})"
+        elif precision:
+            return f"decimal({precision})"
+        else:
+            return "double"
+    else:
+        return "varchar(255)"
 
 def archive_files(tbl):
     """
@@ -730,8 +774,11 @@ def archive_files(tbl):
     )
 
     parsed_root = parse.urlparse(options.staging_hvr)
+    staging_root = None
     if parsed_root.scheme == 'hdfs' and parsed_root.netloc:
         staging_root = parsed_root.path or '/'
+    if not staging_root:
+        raise ValueError("Invalid staging HVR path: {}".format(options.staging_hvr))
     archive_root = f"{staging_root}/_hvr_archive"
     hdfs.create_dir(archive_root, recursive=True)
 
@@ -809,33 +856,81 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
     TRUNCATE
     {  5, 't', "trunc",       "truncate" },    
     '''
-    cols_for_insert = [col for col in src_cols.keys() if col in tgt_cols.keys()]
-    merge_cols = f""
-    for i, col in enumerate(cols_for_insert):
-        merge_cols+= f"bas_.`{col}` = bur_.`{col}` AND "
-    options.connections.hive.cursor.execute(f"SELECT COUNT(*) FROM {options.connections.hive.database}.`{src_tbl}` WHERE `hvr_change_op` in (0, 10, 20, 30)")
-    dels = options.connections.hive.cursor.fetchone()[0]
-    options.connections.hive.cursor.execute(f"SELECT COUNT(*) FROM {options.connections.hive.database}.`{src_tbl}` WHERE `hvr_change_op` in (3, 4, 13)")
-    bef_upd = options.connections.hive.cursor.fetchone()[0]
-    options.connections.hive.cursor.execute(f"SELECT COUNT(*) FROM {options.connections.hive.database}.`{src_tbl}` WHERE `hvr_change_op` in (1, 21, 11, 31, 41, 51)")
-    ins = options.connections.hive.cursor.fetchone()[0]
-    options.connections.hive.cursor.execute(f"SELECT COUNT(*) FROM {options.connections.hive.database}.`{src_tbl}` WHERE `hvr_change_op` in (2, 22, 12, 32, 42, 52)")
-    aft_upd = options.connections.hive.cursor.fetchone()[0]
-    options.connections.hive.cursor.execute(f"SELECT COUNT(*) FROM {options.connections.hive.database}.`{src_tbl}` WHERE `hvr_change_op`=5")
-    truncates = options.connections.hive.cursor.fetchone()[0]
+    try:
+        keys = options.table_keys[tgt_tbl]
+    except KeyError:
+        LOGGER.error(f"Table {tgt_tbl} not in HVR_TBL_KEYS")
+        raise KeyError(f"Table {tgt_tbl} not in HVR_TBL_KEYS")
+    cols_for_insert = ", ".join(f"`{c}`" for c in [col for col in src_cols.keys() if col in tgt_cols.keys()])
+    on_clause = " AND ".join(f"bas_.`{k}` = bur_.`{k}`" for k in keys if k in tgt_cols.keys() and k in src_cols.keys())
+    if not on_clause:
+        raise ValueError(
+            f"Cannot build MERGE ON clause for `{tgt_tbl}`: "
+            f"no valid key columns found in both src and tgt"
+        )
+    key_partition = ", ".join(f"`{k}`" for k in keys)
+    missing_keys = [k for k in keys if (k not in tgt_cols or k not in src_cols) and not k.startswith('hvr_')]
+    if missing_keys:
+        LOGGER.warning(f"Missing key columns for merge condition: {missing_keys}. This may lead to incorrect merges if there are multiple records with the same key values.")
+    if len(keys) == len([c for c in tgt_cols if not c.startswith('hvr_')]):
+        LOGGER.warning(f"All columns are defined as keys for table `{tgt_tbl}`. This may lead to duplicate rows in the target.")
+    options.connections.hive.cursor.execute(f"""
+        SELECT
+            COUNT(CASE WHEN `hvr_change_op` IN (0,10,20,30)          THEN 1 END),
+            COUNT(CASE WHEN `hvr_change_op` IN (3,4,13)              THEN 1 END),
+            COUNT(CASE WHEN `hvr_change_op` IN (1,21,11,31,41,51)    THEN 1 END),
+            COUNT(CASE WHEN `hvr_change_op` IN (2,22,12,32,42,52)    THEN 1 END),
+            COUNT(CASE WHEN `hvr_change_op` = 5                      THEN 1 END)
+        FROM {options.connections.hive.database}.`{src_tbl}`
+        """)
+    dels, bef_upd, ins, aft_upd, truncates = options.connections.hive.cursor.fetchone()
 
     #Temporary - Most likely this is not needed on a properly configured HIVE db
     options.connections.hive.cursor.execute("SET hive.auto.convert.join=false")
     options.connections.hive.cursor.execute("SET hive.auto.convert.join.noconditionaltask=false")
 
-    options.connections.hive.cursor.execute(f"MERGE INTO {tgt_tbl} AS bas_ USING `{src_tbl}` AS bur_ ON ( {merge_cols}bur_.`hvr_change_op` in (0,3,4,10,13,20,30)) WHEN MATCHED THEN DELETE")
-    LOGGER.info(f"Integrated {dels+bef_upd} delete(s) for the table `{tgt_tbl}` ({dels} delete(s) and {bef_upd} before update(s))")
-    options.connections.hive.cursor.execute(f"INSERT INTO {tgt_tbl} SELECT {', '.join(cols_for_insert)} FROM `{src_tbl}` WHERE `hvr_change_op` in (1, 21, 11, 31, 41, 51, 2, 22, 12, 32, 42, 52)")
-    LOGGER.info(f"Integrated {ins+aft_upd} insert(s) for the table `{tgt_tbl}` ({ins} insert(s) and {aft_upd} after update(s))")
+    if truncates > 0:
+        options.connections.hive.cursor.execute(
+            f"SELECT MAX(`hvr_change_sequence`) FROM `{src_tbl}` WHERE `hvr_change_op` = 5"
+        )
+        trunc_seq = options.connections.hive.cursor.fetchone()[0]
+    else:
+        trunc_seq = None
+        delete_merge = f"MERGE INTO {tgt_tbl} AS bas_ USING `{src_tbl}` \
+                    AS bur_ ON ({on_clause}) \
+                    WHEN MATCHED AND bur_.`hvr_change_op` IN (0,3,4,10,13,20,30) THEN DELETE"
+        LOGGER.debug(f"Executing: \n {delete_merge}")
+        options.connections.hive.cursor.execute(delete_merge)
+        LOGGER.info(f"Integrated {dels+bef_upd} delete(s) for the table `{tgt_tbl}` ({dels} delete(s) and {bef_upd} before update(s))")
+    
+    seq_filter = f"AND `hvr_change_sequence` > '{trunc_seq}'" if trunc_seq else ""
+    insert_stmt = f"INSERT INTO {tgt_tbl} \
+                    SELECT {cols_for_insert} FROM ( \
+                        SELECT *, \
+                            ROW_NUMBER() OVER (PARTITION BY {key_partition} ORDER BY `hvr_change_sequence` DESC) AS rn \
+                            FROM `{src_tbl}` \
+                            WHERE `hvr_change_op` in (1, 21, 11, 31, 41, 51, 2, 22, 12, 32, 42, 52) \
+                            {seq_filter}\
+                        ) latest \
+                    WHERE latest.rn = 1"
+
     if truncates > 0:
         options.connections.hive.cursor.execute(f"TRUNCATE TABLE `{tgt_tbl}`")
         LOGGER.info(f"Integrated {truncates} truncate for the table `{tgt_tbl}`.")
     
+    LOGGER.debug(f"Executing: \n {insert_stmt}")
+    options.connections.hive.cursor.execute(insert_stmt)
+    LOGGER.info(f"Integrated {ins+aft_upd} insert(s) for the table `{tgt_tbl}` ({ins} insert(s) and {aft_upd} after update(s))")
+    
+    if truncates > 0:
+        post_truncate_delete_merge = f"MERGE INTO {tgt_tbl} AS bas_ USING `{src_tbl}` \
+                    AS bur_ ON ({on_clause}) \
+                    WHEN MATCHED AND bur_.`hvr_change_op` IN (0,3,4,10,13,20,30) \
+                    AND bur_.`hvr_change_sequence` > '{trunc_seq}' THEN DELETE"
+        LOGGER.debug(f"Executing: \n {post_truncate_delete_merge}")
+        options.connections.hive.cursor.execute(post_truncate_delete_merge)
+        LOGGER.info(f"Integrated {dels+bef_upd} delete(s) for the table `{tgt_tbl}` ({dels} delete(s) and {bef_upd} before update(s))")
+
     options.connections.hive.cursor.execute(f"TRUNCATE TABLE `{src_tbl}`")
     LOGGER.debug(f"Truncated burst table `{src_tbl}`")
 
@@ -861,9 +956,11 @@ def compare_definition(tbls: List[str], create_stmts: List[str], col_dicts: List
                     else:
                         LOGGER.info(f"Table {t} has to be dropped an recreated due to data type mismatch")
                         drop_and_recreate([t], [create_stmts[tbls.index(t)]])
+                        break
                 else:
                     LOGGER.info(f"Table {t} has to be dropped an recreated due to column mismatch")
                     drop_and_recreate([t], [create_stmts[tbls.index(t)]])
+                    break
         else:
             LOGGER.info(f"Table {t} does not exist")
             LOGGER.debug(f"Create statement:\n{create_stmts[tbls.index(t)]}")
@@ -884,6 +981,10 @@ def process_table(tbl, refr: bool = False, recreate: bool = False):
         column_dict_int, int_tbl_nm, create_stmt_int = create_table(tbl, burst=True, internal=True)
         compare_definition([ext_tbl_nm, int_tbl_nm], [create_stmt_ext, create_stmt_int], [column_dict_ext, column_dict_int])
 
+    LOGGER.debug(f"Inserting data into '{int_tbl_nm}' from '{ext_tbl_nm}'")
+    if not recreate:
+        options.connections.hive.cursor.execute(f"TRUNCATE TABLE `{int_tbl_nm}`")
+        LOGGER.debug(f"Truncated table {int_tbl_nm} before insert")
     options.connections.hive.cursor.execute(insert_data(ext_tbl_nm, int_tbl_nm, column_dict_ext, column_dict_int))
     LOGGER.info(f"Data inserted into '{int_tbl_nm}'")
     if not refr:
@@ -909,9 +1010,6 @@ def main():
         if options.mode not in ['refr_write_end', 'integ_end']:
             return
         else:
-            if options.tables == ['']:
-                    LOGGER.debug("No tables to process this cycle")
-                    return
             tbls = options.tables
             LOGGER.info(f"Table(s) to process: {tbls}")
             cols = options.columns
@@ -937,8 +1035,9 @@ def main():
         # conn.close()
     
 if __name__ == "__main__":
-    options = process_args(sys.argv)
-    main()
+    if sys.argv[1] in ['refr_write_end', 'integ_end']:
+        options = process_args(sys.argv)
+        main()
 
 '''
 NOTES:

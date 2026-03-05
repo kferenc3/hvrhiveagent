@@ -433,10 +433,10 @@ class HiveClient(BaseClient):
                 arg = arg[1:-1]
         try:
             host, port, database, username, password = args
-            result = {"port": port, "database": database, "username": username, "password": password}
+            result = {"port": int(port), "database": database, "username": username, "password": password}
         except ValueError:
             host, port, database, username = args
-            result = {"port": port, "database": database, "username": username}
+            result = {"port": int(port), "database": database, "username": username}
         if host == "zookeeper":
             zookeper_hosts = os.environ.get('HVR_HIVEAGENT_ZOOKEEPER', '')
             if zookeper_hosts == '':

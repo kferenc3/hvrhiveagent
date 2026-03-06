@@ -65,23 +65,6 @@
 #     99/99/2025 FK: Initial release
 #
 ################################################################################
-'''
-HVR environment variables that can be useful:
-    'HVR_AGENT_BEGIN_TSTAMP', 
-	'HVR_CONFIG'
-	'HVR_DAEMON'
-	'HVR_HOME'
-	'HVR_HUB'
-	'HVR_JOB_NAME'
-	'HVR_JOB_RETRIES'
-	'HVR_LOC_STATEDIR'
-	'HVR_SCHED_PID'
-	'HVR_SCHED_SESS_TIMEO'
-	'HVR_TBL_KEYS_BASE'
-	'HVR_TBL_NAMES'
-	'HVR_TMP'
-	'HVR_VERSION'
-'''
 
 import os
 import sys
@@ -95,12 +78,17 @@ import json
 import posixpath
 import getopt
 import random
+import math
 from urllib import parse
 from dotenv import load_dotenv
 from typing import Dict, List, Tuple, Union
 from kazoo.client import KazooClient
 from cryptography.hazmat.primitives import serialization, hashes
 from cryptography.hazmat.primitives.asymmetric import padding
+
+VERSION = "0.1"
+CA_TRUSTSTORE_PATH = '/hvr/hvr6/hvr_config/etc/cert/cm-auto-global_truststore.pem'
+TARGET_BUCKET_MB = 256
 
 load_dotenv()
 #############################
@@ -118,8 +106,6 @@ LOGGER.addHandler(console_handler)
 LOGGER.setLevel(logging.INFO)
 #############################
 
-VERSION = "0.1"
-CA_TRUSTSTORE_PATH = '/hvr/hvr6/hvr_config/etc/cert/cm-auto-global_truststore.pem'
 
 class RefreshOptions:
     '''Not used yet'''
@@ -154,6 +140,7 @@ class Options:
     staging_hvr = ''
     staging_db = ''
     distribution_keys = ''
+    partition_keys = ''
     files = ''
     tables = []
     table_keys = {}
@@ -469,29 +456,21 @@ class HiveClient(BaseClient):
             LOGGER.debug("No password provided. Continuing with passwordless connection")
         return result
 
-class HdfsClient(BaseClient):
-    def __init__(self, connection_string: Tuple[str,None] = None):
-        self.connection_string = connection_string
-        parsed = self.parse_connect_string()
-        self.hdfs = self.connect_to_hdfs()
-
-    def parse_connect_string(self):
-        pass
-    
+class HdfsClient():
+    def __init__(self, hdfs_host, hdfs_port, user):
+        self.hdfs_host = hdfs_host
+        self.hdfs_port = hdfs_port
+        self.user = user
+        self.connection = self.connect_to_hdfs()
+        
     def connect_to_hdfs(self):
-        pass
-
-def hdfs_connect(host, port, user):
-    hdfs = fs.HadoopFileSystem(host=host, port=port, user=user)
-    # In case Kerberos authentication:
-    # fs.HadoopFileSystem(host=host, port=port, user=user, kerb_ticket=None)
-    return hdfs
+        return fs.HadoopFileSystem(host=self.hdfs_host, port=self.hdfs_port, user=self.user)
 
 def process_args(argv) -> Options:
     options = Options()
     if len(argv) < 4:
-        print("Usage: hvrhiveagent.py mode loc chn [args]")
-        sys.exit(1)
+        LOGGER.error("Usage: hvrhiveagent.py mode loc chn [args]")
+        raise ValueError("Not enough arguments provided")
 
     options.mode     = argv[1]
     options.channel  = argv[2]
@@ -503,7 +482,6 @@ def process_args(argv) -> Options:
             options.recreate_tables_on_refresh = True
 
     # Read HVR environment variables
-    LOGGER.debug(f"HVR_TBL_KEYS: {os.getenv('HVR_TBL_KEYS', '')}")
     options.hvr_home   = os.getenv('HVR_HOME', '')
     options.hvr_config = os.getenv('HVR_CONFIG', '')
     options.hvr_tmp    = os.getenv('HVR_TMP', '/tmp')
@@ -518,6 +496,7 @@ def process_args(argv) -> Options:
     options.staging_hvr = os.getenv('HVR_FILE_LOC', '')
     options.staging_db  = os.getenv('HVR_HIVEAGENT_STAGINGDB', '')
     options.distribution_keys = os.getenv('HVR_HIVEAGENT_DISTKEYS', '')
+    options.partition_keys = os.getenv('HVR_HIVEAGENT_PARTKEYS', '')
     options.hvr_connect_string = os.getenv('HVR_HIVEAGENT_HVRCONNECT', '')
     options.hive_connect_string = os.getenv('HVR_HIVEAGENT_HIVECONNECT', '')
     try:
@@ -548,8 +527,45 @@ def process_args(argv) -> Options:
     
     if not options.verify_ssl:
         requests.packages.urllib3.disable_warnings()
+    options.connections.hdfs = HdfsClient(options.hdfs_host, options.hdfs_port, options.connections.hive.username)
 
     return options
+
+def _ideal_bucket_count(tbl: str) -> int:
+    """Calculate ideal bucket count from HDFS staging file sizes.
+    
+    Only called during refresh (refr_write_end), where staging files
+    represent the full dataset — so no estimation fallback is needed.
+    Bucket count is rounded up to the nearest power of 2 and clamped to [1, 256].
+    """
+    CSV_TO_ORC_RATIO = 7  # ORC is ~5-10x smaller than CSV; 7 is a conservative midpoint
+    target_bytes = TARGET_BUCKET_MB * 1024 * 1024
+
+    parsed = parse.urlparse(options.staging_hvr)
+    table_dir = f"{parsed.path.rstrip('/')}/{tbl}"
+    try:
+        infos = options.connections.hdfs.connection.get_file_info(
+            fs.FileSelector(table_dir, recursive=True)
+        )
+        csv_bytes = sum(info.size for info in infos if info.type == fs.FileType.File)
+    except Exception as e:
+        LOGGER.warning(f"Could not read HDFS staging size for {tbl}: {e}; defaulting to 1 bucket")
+        return 1
+
+    if not csv_bytes:
+        LOGGER.warning(f"No staging files found for {tbl}; defaulting to 1 bucket")
+        return 1
+
+    orc_bytes = csv_bytes // CSV_TO_ORC_RATIO
+    raw = math.ceil(orc_bytes / target_bytes)
+    count = min(max(1, 1 << (raw - 1).bit_length()), 256)
+
+    LOGGER.info(
+        f"Bucket count for `{tbl}`: {count} "
+        f"(CSV {csv_bytes / 1024**2:.1f} MB → est. ORC {orc_bytes / 1024**2:.1f} MB, "
+        f"target {TARGET_BUCKET_MB} MB/bucket)"
+    )
+    return count
 
 def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Tuple[Dict[str, str], str, str]:
     # TODO: __x and __bx are essentially the same. Currently the burst logic is not separated on the external layer
@@ -564,37 +580,60 @@ def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Tuple
     tbl_name = f"{tbl}{suffix}"
     crt_start = "EXTERNAL " if not internal else ""
     crt_stmt = f"CREATE {crt_start}TABLE {tbl_name} (\n"
+    crt_end = ""
+    primary_keys = []
     if not internal:
-        col_dict = generate_column_dict(tbl, 'external', burst)
+        col_dict, _ = generate_column_dict(tbl, 'external', burst)
         crt_end = ")\nROW FORMAT SERDE \n 'org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe'\nWITH SERDEPROPERTIES ("
         serde_props, tbl_props = get_csv_format()
         crt_end += f"\n  {serde_props})\nSTORED AS TEXTFILE LOCATION '{options.staging_db}/{tbl}/'\nTBLPROPERTIES (\n    {tbl_props})"
     else:
-        col_dict = generate_column_dict(tbl, 'internal', burst)
+        col_dict, primary_keys = generate_column_dict(tbl, 'internal', burst)
+        if options.partition_keys != '':
+            part_keys = options.partition_keys.split(';')
+            part_key_str = ""
+            for pk in part_keys:
+                if pk.startswith(f"{tbl}:"):
+                    pk_list = pk.split(':')[1].split(',')
+                    for k in pk_list:
+                        try:
+                            part_key_str += f"`{k}` {col_dict.pop(k)}, "
+                            if k in primary_keys:
+                                primary_keys.remove(k)
+                        except KeyError:
+                            LOGGER.warning(f"Partition key {k} for table {tbl} not found in column definitions, skipping this partition key")
+            if part_key_str != "":
+                crt_end += f")\nPARTITIONED BY ({part_key_str.rstrip(', ')})\nCLUSTERED BY ("
+            else:
+                LOGGER.warning(f"No partition keys found for table {tbl}, skipping partitioning")
+                crt_end += f")\nCLUSTERED BY ("
+        else:
+            crt_end += f")\nCLUSTERED BY ("
         if options.distribution_keys != '':
-            dist_keys = ''
+            dist_keys = []
             dist_key_list = options.distribution_keys.split(';')
             for tbl_keys in dist_key_list:
                 d_tbl, keys = tbl_keys.split(':')
                 if d_tbl == tbl:
                     dist_keys = keys.split(',')
-            if dist_keys != '':
-                crt_end = f")\nCLUSTERED BY ("
+            if dist_keys != []:
                 for key in dist_keys:
                     crt_end += f"`{key}`, "
                 crt_end = crt_end.rstrip(", ") + ")\n"
             else:
                 LOGGER.warning(f"No distribution keys found for table {tbl}, clustering by first column")
                 first_key = list(col_dict.keys())[0]
-                crt_end = f")\nCLUSTERED BY (`{first_key}`)\n"
+                crt_end += f"`{first_key}`)\n"
         else:
             LOGGER.warning(f"No distribution keys found for table {tbl}, clustering by first column")
             first_key = list(col_dict.keys())[0]
-            crt_end = f")\nCLUSTERED BY (`{first_key}`)\n"
-        #TODO: make number of buckets configurable - using 1 as that is the default in HVR5 as well
-        crt_end += f"INTO 1 BUCKETS STORED AS ORC TBLPROPERTIES ('transactional'='true')"
+            crt_end += f"`{first_key}`)\n"
+        buckets = _ideal_bucket_count(tbl) if not burst else 1
+        crt_end += f"INTO {buckets} BUCKETS STORED AS ORC TBLPROPERTIES ('transactional'='true')"
     for key, val in col_dict.items():
         crt_stmt += f"`{key}` {val}, \n"
+    if primary_keys:
+        crt_stmt += f"CONSTRAINT pk_{tbl} PRIMARY KEY ({', '.join(f'`{k}`' for k in primary_keys)}) DISABLE NOVALIDATE\n"
     crt_stmt = crt_stmt.rstrip(", \n") + crt_end
 
     return col_dict, tbl_name, crt_stmt
@@ -624,6 +663,7 @@ def get_csv_format():
             hub=options.hub, channel=options.channel), 
             {"action_type": "FileFormat"}, {}, None, True
     )
+    
     
     for action in resp:
         if 'HeaderLine' in action['params'].keys():
@@ -665,11 +705,24 @@ def generate_column_dict(tbl_name: str, type: str, burst: bool = False) -> dict:
             hub=options.hub, channel=options.channel, table=tbl_name), 
             {}, {}, None, True
     )
+
+    # For distubution keys the environment variable takes precedence, however if that is not defined for the table, 
+    # we also check if the API returns any distribution keys defined on the columns. 
+    dist_keys = [options.distribution_keys.split(';')[i].split(':')[1].split(',') for i, t in enumerate(options.tables) if t == tbl_name]
+    primary_keys = []
+    if not dist_keys:
+        dist_key_from_variable = False
+    else:
+        dist_key_from_variable = True
     for col in resp:
         column_dict[col] = convert_datatypes(resp[col]['data_type'], resp[col]['attributes'])
         if type != 'external':
-            if not resp[col]['attributes']['nullable']:
+            if not resp[col]['attributes']['nullable'] and 'key' not in resp[col]:
                 column_dict[col] += " NOT NULL"
+            if not dist_key_from_variable and 'distrib_key' in resp[col]:
+                dist_keys.append(col)
+            if 'key' in resp[col]:
+                primary_keys.append(col)
 
     if not burst and type == 'internal':
         pass
@@ -678,8 +731,9 @@ def generate_column_dict(tbl_name: str, type: str, burst: bool = False) -> dict:
         column_dict['hvr_change_op'] = "int"
         column_dict['hvr_change_sequence'] = "varchar(45)"
         column_dict['hvr_change_time'] = "timestamp" if type=='internal' else "varchar(50)"
-
-    return column_dict
+    if not dist_key_from_variable:
+        options.distribution_keys += f";{tbl_name}:{','.join(dist_keys)}" if dist_keys else f""
+    return column_dict, primary_keys
 
 def convert_datatypes(dtype, attrs):
     if dtype == 'number':
@@ -755,6 +809,64 @@ def convert_datatypes(dtype, attrs):
     else:
         return "varchar(255)"
 
+def archive_stale_files():
+    """
+    Move any CSV files in the staging directory that are NOT listed in options.files
+    to {options.staging_hvr}/_hvr_archive. Called once before processing any tables
+    to prevent stale files from causing data issues in Hive.
+    """
+    if not options.staging_hvr:
+        raise ValueError("options.staging_hvr must be set before archiving stale files")
+
+    parsed_root = parse.urlparse(options.staging_hvr)
+    staging_root = None
+    if parsed_root.scheme == 'hdfs' and parsed_root.netloc:
+        staging_root = parsed_root.path or '/'
+    if not staging_root:
+        raise ValueError("Invalid staging HVR path: {}".format(options.staging_hvr))
+
+    archive_root = f"{staging_root}/_hvr_archive"
+
+    # Build a set of all known absolute paths from this cycle's file list
+    known_files = set()
+    for tbl_files in options.files:
+        for raw_path in tbl_files.split(','):
+            file_path = raw_path.strip()
+            if not file_path:
+                continue
+            if file_path.startswith("hdfs://") or file_path.startswith("/"):
+                known_files.add(file_path)
+            else:
+                known_files.add(f"{staging_root}/{file_path.lstrip('/')}")
+
+    # List all files recursively, skip the archive subtree
+    selector = fs.FileSelector(staging_root, recursive=True)
+    all_infos = options.connections.hdfs.connection.get_file_info(selector)
+    stale = [
+        info for info in all_infos
+        if info.type == fs.FileType.File
+        and info.path.endswith('.csv')
+        and not info.path.startswith(f"{staging_root}/_hvr_archive")
+        and info.path not in known_files
+    ]
+
+    if not stale:
+        LOGGER.debug("No stale CSV files found in staging directory")
+        return
+
+    LOGGER.info(f"Found {len(stale)} stale CSV file(s) to archive before processing")
+    options.connections.hdfs.connection.create_dir(archive_root, recursive=True)
+
+    for info in stale:
+        src_path = info.path
+        rel_path = src_path[len(staging_root) + 1:] if src_path.startswith(staging_root + "/") else posixpath.basename(src_path)
+        dest_path = f"{archive_root}/{rel_path}"
+        dest_parent = posixpath.dirname(dest_path)
+        if dest_parent:
+            options.connections.hdfs.connection.create_dir(dest_parent, recursive=True)
+        LOGGER.info("Archiving stale file %s to %s", src_path, dest_path)
+        options.connections.hdfs.connection.move(src_path, dest_path)
+
 def archive_files(tbl):
     """
     Move the files listed in options.files into {options.staging_hvr}/_hvr_archive.
@@ -767,11 +879,11 @@ def archive_files(tbl):
         LOGGER.debug("No files provided in options.files; nothing to archive")
         return
 
-    hdfs = hdfs_connect(
-        options.hdfs_host,
-        options.hdfs_port,
-        options.connections.hive.username
-    )
+    # hdfs = hdfs_connect(
+    #     options.hdfs_host,
+    #     options.hdfs_port,
+    #     options.connections.hive.username
+    # )
 
     parsed_root = parse.urlparse(options.staging_hvr)
     staging_root = None
@@ -780,7 +892,7 @@ def archive_files(tbl):
     if not staging_root:
         raise ValueError("Invalid staging HVR path: {}".format(options.staging_hvr))
     archive_root = f"{staging_root}/_hvr_archive"
-    hdfs.create_dir(archive_root, recursive=True)
+    options.connections.hdfs.connection.create_dir(archive_root, recursive=True)
 
     for tbl_files in options.files:
         for raw_path in tbl_files.split(','):
@@ -798,7 +910,7 @@ def archive_files(tbl):
                 src_path = f"{staging_root}/{file_path.lstrip('/')}"
 
             
-            info = hdfs.get_file_info(src_path)
+            info = options.connections.hdfs.connection.get_file_info(src_path)
             if info.type != fs.FileType.File:
                 LOGGER.warning("Skipping %s; expected a file but found %s", src_path, info.type)
                 continue
@@ -811,10 +923,10 @@ def archive_files(tbl):
             dest_path = f"{archive_root}/{rel_path}"
             dest_parent = posixpath.dirname(dest_path)
             if dest_parent:
-                hdfs.create_dir(dest_parent, recursive=True)
+                options.connections.hdfs.connection.create_dir(dest_parent, recursive=True)
 
             LOGGER.debug("Archiving %s to %s", src_path, dest_path)
-            hdfs.move(src_path, dest_path)
+            options.connections.hdfs.connection.move(src_path, dest_path)
 
 def table_exists(database, table_name):
     options.connections.hive.cursor.execute(f"SHOW TABLES in `{database}` LIKE '{table_name}'")
@@ -998,9 +1110,6 @@ def process_table(tbl, refr: bool = False, recreate: bool = False):
 
 def main():
     
-    # conn = hive_connect(host=options.hive_host, port=options.hive_port, user=options.hive_user, database=options.database)
-    # LOGGER.debug(f"Connected to Hive at {options.hive_host}:{options.hive_port}, database: {options.database} as user: {options.hive_user}")
-    # cur  = conn.cursor()
     # These set of statements are ran by HVR 5 as well when creating ACID tables. If these are already turned on we can skip, but leave this here in case we need it.
     # options.connections.hive.cursor.execute('''SET hive.support.concurrency=true''')
     # options.connections.hive.cursor.execute('''SET hive.exec.dynamic.partition.mode=nonstrict''')
@@ -1018,6 +1127,9 @@ def main():
                     LOGGER.debug(f"Staging HVR location set to: {options.staging_hvr}")
             LOGGER.debug(f"File names: {options.files}")
 
+            
+            archive_stale_files()
+
             if options.mode == 'refr_write_end':
                 LOGGER.info("Refresh cycle to HDFS completed")
                 for tbl in tbls:
@@ -1031,8 +1143,6 @@ def main():
                     process_table(tbl, refr=False)
     finally:
         options.connections.hive.close_connection()
-        # cur.close()
-        # conn.close()
     
 if __name__ == "__main__":
     if sys.argv[1] in ['refr_write_end', 'integ_end']:
@@ -1040,11 +1150,6 @@ if __name__ == "__main__":
         main()
 
 '''
-NOTES:
-1. Parse runtime arguments ➜ derive list of tables to process this cycle.
-  • Validate the list is non-empty and contains fully-qualified names (schema.tbl) to avoid collisions.
-2. Fetch current metadata for each table from the HVR catalogs (hvr_column, hvr_table) or another trusted repository.
-  • Capture datatype, nullable flag, replication key, and (if target is distributed) the distribution key – you’ll need all of them when you (re)create burst.
 3. Derive the burst‐table name (table*b) and check existence in the target DB. HVR always uses the suffix “*b” for staging tables [Objects-inside-DB-locations].
 4. If the burst does not exist:
   • CREATE it with the exact column list, data types, replication key, and the same distribution key as the base table. Omitting the distribution key is the #1 cause of mis-aligned merges in clustered targets [Keys-concepts].

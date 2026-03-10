@@ -7,7 +7,7 @@
 #
 # SYNOPSIS
 #     as agent
-#     python hvrhiveagent.py mode loc chn agrs
+#     python hvrhiveagent.py mode chn loc agrs
 #   
 # DESCRIPTION
 #     This script can be used to refresh and integrate data into HIVE ACID tables from HDFS.
@@ -44,6 +44,10 @@
 #            
 #     HVR_HIVEAGENT_DISTKEYS
 #         Key-pair values of distribution keys for each table. Tables are separated by ';', keys by ','
+#         E.g.: tbl2:key1,key2;tbl2:key1,key2,key3
+#
+#     HVR_HIVEAGENT_PARTKEYS
+#         Key-pair values of partition keys for each table. Tables are separated by ';', keys by ','
 #         E.g.: tbl2:key1,key2;tbl2:key1,key2,key3
 #
 #     HVR_HIVEAGENT_HIVECONNECT
@@ -83,7 +87,7 @@ from urllib import parse
 from dotenv import load_dotenv
 from typing import Dict, List, Tuple, Union
 from kazoo.client import KazooClient
-from cryptography.hazmat.primitives import serialization, hashes
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 
 VERSION = "0.1"
@@ -96,7 +100,7 @@ load_dotenv()
 LOGGER = logging.getLogger("hvrhiveagent")
 formatter = logging.Formatter("%(name)s - %(levelname)s - %(lineno)d - %(message)s ")
 LOG_LEVELS = {
-        0: "INFO",                    # Logging disabled
+        0: "INFO",                    # Default. Status messages only
         1: "WARNING",
         2: "DEBUG",
     }
@@ -143,6 +147,7 @@ class Options:
     partition_keys = ''
     files = ''
     tables = []
+    columns = []
     table_keys = {}
     recreate_tables_on_refresh = False
     connections = Connections()
@@ -349,20 +354,17 @@ class HvrClient(BaseClient):
             if args[a].startswith("'"):
                 astr = args[a]
                 args[a] = astr[1:-1]
-        for arg in args:
-            if arg[0] == "'":
-                arg = arg[1:-1]
         if len(args) != 4:
             raise ValueError("Expecting HVR connection in the form '<uri> <username> refr/pwd <secret>'")
         uri, username, secret_type, secret = args
-        result = {"uri": uri.lstrip("-R"), "username": username}
+        result = {"uri": uri, "username": username}
         if secret_type == "pwd":
             result["password"] = self.pwd_en_de_crypt(secret, "encrypt")
         elif secret_type == "refr":
             result["refresh_token"] = self.pwd_en_de_crypt(secret, "encrypt")
             result["refresh_token_valid_until"] = time.time() + 604800 - (24 * 60 * 60)
         else:
-            raise ValueError(f"Secret type must be 'pwd' or 'refr'. Found {arg[2]}")
+            raise ValueError(f"Secret type must be 'pwd' or 'refr'. Found {args[2]}")
         return result
 
 class HiveClient(BaseClient):
@@ -375,7 +377,6 @@ class HiveClient(BaseClient):
         self.port = parsed['port']
         self.database = parsed['database']
         self.password = parsed.get('password','')
-        self.ldap_domain = 'DIBUAT.AE'
         self.connection = self.init_connection()
         self.cursor = self.connection.cursor()
 
@@ -402,6 +403,7 @@ class HiveClient(BaseClient):
                 raise
         else:
             return hive_connect(host=self.host, port=self.port, username=self.username, database=self.database)
+    
     def close_connection(self):
         self.cursor.close()
         self.connection.close()
@@ -415,15 +417,12 @@ class HiveClient(BaseClient):
             if args[a].startswith("'"):
                 astr = args[a]
                 args[a] = astr[1:-1]
-        for arg in args:
-            if arg[0] == "'":
-                arg = arg[1:-1]
-        try:
-            host, port, database, username, password = args
-            result = {"port": int(port), "database": database, "username": username, "password": password}
-        except ValueError:
-            host, port, database, username = args
-            result = {"port": int(port), "database": database, "username": username}
+        
+        if len(args) not in (4,5):
+            LOGGER.error("Expecting Hive connection in the form 'host port database username [password]'")
+            raise ValueError("Expecting Hive connection in the form 'host port database username [password]'")
+        host, port, database, username = args[:4]
+        result = {"port": int(port), "database": database, "username": username}            
         if host == "zookeeper":
             zookeper_hosts = os.environ.get('HVR_HIVEAGENT_ZOOKEEPER', '')
             if zookeper_hosts == '':
@@ -488,6 +487,8 @@ def process_args(argv) -> Options:
     options.hub        = os.getenv('HVR_HUB', 'hvrhub')
     options.files      = os.getenv('HVR_FILE_NAMES', '').split(':')
     options.tables     = os.getenv('HVR_TBL_NAMES', '').split(':')
+    if len(options.tables) != len(os.getenv('HVR_TBL_KEYS', '').split(':')):
+        LOGGER.warning("The number of tables and table keys provided do not match.")
     options.table_keys = {tbl: keys.split(',') for tbl, keys in zip(options.tables, os.getenv('HVR_TBL_KEYS', '').split(':'))}
     options.columns    = os.getenv('HVR_COL_NAMES', '').split(':')
     options.hdfs_host  = os.getenv('HDFS_HOST', '')
@@ -527,7 +528,11 @@ def process_args(argv) -> Options:
     
     if not options.verify_ssl:
         requests.packages.urllib3.disable_warnings()
-    options.connections.hdfs = HdfsClient(options.hdfs_host, options.hdfs_port, options.connections.hive.username)
+    try:
+        options.connections.hdfs = HdfsClient(options.hdfs_host, options.hdfs_port, options.connections.hive.username)
+    except Exception as e:
+        LOGGER.error(f"Failed to create HDFS client: {e}")
+        raise
 
     return options
 
@@ -557,7 +562,7 @@ def _ideal_bucket_count(tbl: str) -> int:
         return 1
 
     orc_bytes = csv_bytes // CSV_TO_ORC_RATIO
-    raw = math.ceil(orc_bytes / target_bytes)
+    raw = max(1,math.ceil(orc_bytes / target_bytes))
     count = min(max(1, 1 << (raw - 1).bit_length()), 256)
 
     LOGGER.info(
@@ -579,7 +584,7 @@ def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Tuple
         suffix = "__b"
     tbl_name = f"{tbl}{suffix}"
     crt_start = "EXTERNAL " if not internal else ""
-    crt_stmt = f"CREATE {crt_start}TABLE {tbl_name} (\n"
+    crt_stmt = f"CREATE {crt_start}TABLE `{tbl_name}` (\n"
     crt_end = ""
     primary_keys = []
     if not internal:
@@ -621,13 +626,21 @@ def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Tuple
                     crt_end += f"`{key}`, "
                 crt_end = crt_end.rstrip(", ") + ")\n"
             else:
-                LOGGER.warning(f"No distribution keys found for table {tbl}, clustering by first column")
+                if primary_keys:
+                    LOGGER.warning(f"No distribution keys found for table {tbl}, clustering by primary keys")
+                    crt_end += ", ".join(f"`{k}`" for k in primary_keys) + ")\n"
+                else:
+                    LOGGER.warning(f"No distribution keys or primary keys found for table {tbl}, clustering by first column")
+                    first_key = list(col_dict.keys())[0]
+                    crt_end += f"`{first_key}`)\n"
+        else:
+            if primary_keys:
+                LOGGER.warning(f"No distribution keys found for table {tbl}, clustering by primary keys")
+                crt_end += ", ".join(f"`{k}`" for k in primary_keys) + ")\n"
+            else:
+                LOGGER.warning(f"No distribution keys or primary keys found for table {tbl}, clustering by first column")
                 first_key = list(col_dict.keys())[0]
                 crt_end += f"`{first_key}`)\n"
-        else:
-            LOGGER.warning(f"No distribution keys found for table {tbl}, clustering by first column")
-            first_key = list(col_dict.keys())[0]
-            crt_end += f"`{first_key}`)\n"
         buckets = _ideal_bucket_count(tbl) if not burst else 1
         crt_end += f"INTO {buckets} BUCKETS STORED AS ORC TBLPROPERTIES ('transactional'='true')"
     for key, val in col_dict.items():
@@ -640,8 +653,8 @@ def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Tuple
 
 def insert_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
     #TODO error handling, making sure there are matching columns
-    cols_for_insert = ", ".join([col for col in src_cols.keys() if col in tgt_cols.keys()])
-    insert_stmt = f"INSERT INTO `{tgt_tbl}` SELECT {cols_for_insert} from {src_tbl}"
+    cols_for_insert = ", ".join([f"`{col}`" for col in src_cols.keys() if col in tgt_cols.keys()])
+    insert_stmt = f"INSERT INTO `{tgt_tbl}` SELECT {cols_for_insert} from `{src_tbl}`"
     
     return insert_stmt
 
@@ -659,11 +672,12 @@ def get_csv_format():
         "\\N": "\\\\" * 2 + "N",
     }
     resp = options.connections.hvr6.get(
-        "/api/latest/hubs/{hub}/definition/channels/{channel}/actions".format(
-            hub=options.hub, channel=options.channel), 
-            {"action_type": "FileFormat"}, {}, None, True
-    )
-    
+        f"/api/latest/hubs/{options.hub}/definition/channels/{options.channel}/actions", {"action_type": "FileFormat"}, {}, None, True)
+    if not resp:
+        LOGGER.debug("No file format actions found for channel, using defaults")
+        tbl_props = f"'skip.header.line.count' = '1'" # Default to 1 header line, as that is the most common case. This can be overridden by table properties if needed
+        serde_props = f"'field.delim'='{default_separator}',\n 'line.delim'='{default_lineterminator}',\n 'escape.delim'='{default_escapechar}',\n 'serialization.null.format'='{default_nullstr}',\n 'hive.lazysimple.extended_boolean_literal'='true'"
+        return serde_props, tbl_props
     
     for action in resp:
         if 'HeaderLine' in action['params'].keys():
@@ -697,7 +711,7 @@ def get_csv_format():
 
     return serde_props, tbl_props
 
-def generate_column_dict(tbl_name: str, type: str, burst: bool = False) -> dict:
+def generate_column_dict(tbl_name: str, tbl_type: str, burst: bool = False) -> dict:
     column_dict = {}
     LOGGER.debug(f"Calling endpoint: /api/latest/hubs/{options.hub}/definition/channels/{options.channel}/tables/{tbl_name}/cols")
     resp = options.connections.hvr6.get(
@@ -706,17 +720,22 @@ def generate_column_dict(tbl_name: str, type: str, burst: bool = False) -> dict:
             {}, {}, None, True
     )
 
-    # For distubution keys the environment variable takes precedence, however if that is not defined for the table, 
-    # we also check if the API returns any distribution keys defined on the columns. 
-    dist_keys = [options.distribution_keys.split(';')[i].split(':')[1].split(',') for i, t in enumerate(options.tables) if t == tbl_name]
+    # Build a name→keys map from the env variable (order-independent).
+    # If a table is not listed in the env variable, fall back to keys from the API.
+    dist_key_map = {}
+    if options.distribution_keys:
+        for entry in options.distribution_keys.split(';'):
+            if ':' in entry:
+                t, keys = entry.split(':', 1)
+                dist_key_map[t.strip()] = [k.strip() for k in keys.split(',')]
+
+    dist_keys = dist_key_map.get(tbl_name, [])
+    dist_key_from_variable = bool(dist_keys)
+
     primary_keys = []
-    if not dist_keys:
-        dist_key_from_variable = False
-    else:
-        dist_key_from_variable = True
     for col in resp:
         column_dict[col] = convert_datatypes(resp[col]['data_type'], resp[col]['attributes'])
-        if type != 'external':
+        if tbl_type != 'external':
             if not resp[col]['attributes']['nullable'] and 'key' not in resp[col]:
                 column_dict[col] += " NOT NULL"
             if not dist_key_from_variable and 'distrib_key' in resp[col]:
@@ -724,15 +743,17 @@ def generate_column_dict(tbl_name: str, type: str, burst: bool = False) -> dict:
             if 'key' in resp[col]:
                 primary_keys.append(col)
 
-    if not burst and type == 'internal':
+    if not burst and tbl_type == 'internal':
         pass
     else:
         #TODO metadata column custom naming, additional columns parsed from perository col properties
         column_dict['hvr_change_op'] = "int"
         column_dict['hvr_change_sequence'] = "varchar(45)"
-        column_dict['hvr_change_time'] = "timestamp" if type=='internal' else "varchar(50)"
-    if not dist_key_from_variable:
-        options.distribution_keys += f";{tbl_name}:{','.join(dist_keys)}" if dist_keys else f""
+        column_dict['hvr_change_time'] = "timestamp" if tbl_type == 'internal' else "varchar(50)"
+
+    if not dist_key_from_variable and dist_keys:
+        options.distribution_keys += f";{tbl_name}:{','.join(dist_keys)}"
+    
     return column_dict, primary_keys
 
 def convert_datatypes(dtype, attrs):
@@ -936,7 +957,7 @@ def describe_table(database, table_name):
     options.connections.hive.cursor.execute(f"DESCRIBE `{database}`.`{table_name}`")
     cols = {}
     for name, data_type, *_ in options.connections.hive.cursor.fetchall():
-        if name and name != "# col_name":
+        if name and not name.startswith('#'):
             cols[name] = data_type
     return cols
 
@@ -1008,7 +1029,7 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
         trunc_seq = options.connections.hive.cursor.fetchone()[0]
     else:
         trunc_seq = None
-        delete_merge = f"MERGE INTO {tgt_tbl} AS bas_ USING `{src_tbl}` \
+        delete_merge = f"MERGE INTO `{tgt_tbl}` AS bas_ USING `{src_tbl}` \
                     AS bur_ ON ({on_clause}) \
                     WHEN MATCHED AND bur_.`hvr_change_op` IN (0,3,4,10,13,20,30) THEN DELETE"
         LOGGER.debug(f"Executing: \n {delete_merge}")
@@ -1016,7 +1037,7 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
         LOGGER.info(f"Integrated {dels+bef_upd} delete(s) for the table `{tgt_tbl}` ({dels} delete(s) and {bef_upd} before update(s))")
     
     seq_filter = f"AND `hvr_change_sequence` > '{trunc_seq}'" if trunc_seq else ""
-    insert_stmt = f"INSERT INTO {tgt_tbl} \
+    insert_stmt = f"INSERT INTO `{tgt_tbl}` \
                     SELECT {cols_for_insert} FROM ( \
                         SELECT *, \
                             ROW_NUMBER() OVER (PARTITION BY {key_partition} ORDER BY `hvr_change_sequence` DESC) AS rn \
@@ -1035,7 +1056,7 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
     LOGGER.info(f"Integrated {ins+aft_upd} insert(s) for the table `{tgt_tbl}` ({ins} insert(s) and {aft_upd} after update(s))")
     
     if truncates > 0:
-        post_truncate_delete_merge = f"MERGE INTO {tgt_tbl} AS bas_ USING `{src_tbl}` \
+        post_truncate_delete_merge = f"MERGE INTO `{tgt_tbl}` AS bas_ USING `{src_tbl}` \
                     AS bur_ ON ({on_clause}) \
                     WHEN MATCHED AND bur_.`hvr_change_op` IN (0,3,4,10,13,20,30) \
                     AND bur_.`hvr_change_sequence` > '{trunc_seq}' THEN DELETE"
@@ -1057,9 +1078,10 @@ def drop_and_recreate(tbls: List[str], create_stmts: List[str]):
         options.connections.hive.cursor.execute(create_stmts[tbls.index(t)])
         LOGGER.info(f"Created {ext_int} table {t}")
     
-def compare_definition(tbls: List[str], create_stmts: List[str], col_dicts: List[str]):
+def compare_definition(tbls: List[str], create_stmts: List[str], col_dicts: List[Dict]):
     for t in tbls:
         if table_exists(options.connections.hive.database, t):
+            recreated = False
             db_cols = describe_table(options.connections.hive.database, t)
             for col, dtype in db_cols.items():
                 if col in col_dicts[tbls.index(t)].keys():
@@ -1068,11 +1090,19 @@ def compare_definition(tbls: List[str], create_stmts: List[str], col_dicts: List
                     else:
                         LOGGER.info(f"Table {t} has to be dropped an recreated due to data type mismatch")
                         drop_and_recreate([t], [create_stmts[tbls.index(t)]])
+                        recreated = True
                         break
                 else:
                     LOGGER.info(f"Table {t} has to be dropped an recreated due to column mismatch")
                     drop_and_recreate([t], [create_stmts[tbls.index(t)]])
+                    recreated = True
                     break
+            if not recreated:
+                for col in col_dicts[tbls.index(t)]:
+                    if col not in db_cols:
+                        LOGGER.info(f"Table {t} missing column {col}, recreating")
+                        drop_and_recreate([t], [create_stmts[tbls.index(t)]])
+                        break
         else:
             LOGGER.info(f"Table {t} does not exist")
             LOGGER.debug(f"Create statement:\n{create_stmts[tbls.index(t)]}")
@@ -1148,39 +1178,3 @@ if __name__ == "__main__":
     if sys.argv[1] in ['refr_write_end', 'integ_end']:
         options = process_args(sys.argv)
         main()
-
-'''
-3. Derive the burst‐table name (table*b) and check existence in the target DB. HVR always uses the suffix “*b” for staging tables [Objects-inside-DB-locations].
-4. If the burst does not exist:
-  • CREATE it with the exact column list, data types, replication key, and the same distribution key as the base table. Omitting the distribution key is the #1 cause of mis-aligned merges in clustered targets [Keys-concepts].
-5. If the burst exists:
-  • Compare column list and keys (PK/RK & distribution).
-  • If any drift is detected, DROP + CREATE the burst (HVR’s Integrate job does this automatically when /Recreate context is enabled, your plugin must emulate that).
-6. Grant or validate DML privileges on the burst table for the integrating user. Several targets (Redshift, Teradata) require extra CREATE MACRO or BULK INSERT grants before the load starts.
-7. Copy or move source files from the integrate directory into a staging area that is visible to the target database bulk-loader (S3 bucket for Redshift, BQ GCS-temp, etc.).
-  • Do a quick schema check on the files (header row, field count) before the load to fail fast.
-8. Bulk-load those files into the burst table.
-  • For very large loads split by size so you stay below single-file limits (e.g., 6 GB for Snowflake COPY).
-  • Commit frequency is usually “TABLE” or “CYCLE” to match Integrate /BurstCommitFrequency.
-9. SET-WISE MERGE (UPSERT) from burst into the base table.
-  • Wrap in a transaction; include UPDATE + INSERT path.
-  • Catch affected-row count mismatches (F_JT1478 etc.) and log them.
-10. TRUNCATE the burst table. Do not DROP it unless you recreated DDL earlier; keeping it avoids lock-manager churn on the next cycle.
-11. If you recreated base tables (AdaptDDL scenario) run ANALYZE / OPTIMIZE so the next queries use fresh stats.
-12. House-keeping:
-  • Optionally purge or archive processed files.
-  • Write audit row: table, rows-loaded, rows-merged, duration, warnings.
-  • Emit metric so the hub’s statistics dashboard stays green.
-Common pitfalls this list prevents
-• Mis-matched distribution keys – updates inside MERGE hit the wrong slice and crawl or fail.
-• Forgotten grants – bulk loader throws “permission denied” half way through.
-• Lock escalation when you DROP burst every cycle.
-• Row-count drift not caught (F_JT1478) because you didn’t compare affected-rows.
-• Schema drift that silently breaks the next cycle.
-
-Notes:
-- password management - first .env file
-- F_JV050E: Java installation error
-- F_JG3593: ClassNotFoundException HADOOP
-- F_JG0B09: Error writing to DB staging
-'''

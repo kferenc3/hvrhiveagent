@@ -2,45 +2,46 @@
 Command-line helper for encrypting or decrypting secrets with an RSA key pair.
 
 Usage:
-    python hvr_pwd_encrypt.py [-d] <message> <private_key_path> <public_key_path>
+    python hvr_pwd_encrypt.py <message> <public_key_path>
 
 By default the script encrypts the given message with the public key. Message should be quoted
-in case it contains spaces. Adding the `-d` flag switches to decryption, 
-expecting the message to be base64 text that was produced by this script. Both commands require 
-readable PEM-formatted RSA keys, and the `cryptography` package must be installed.
+in case it contains spaces. A readable PEM-formatted RSA key is required, and the `cryptography` package must be installed.
+
+You will always be prompted for an optional password to append to the message. Leave blank to skip.
 """
 
 import os
 import base64
 import sys
 import getopt
+import getpass
 from cryptography.hazmat.primitives import serialization, hashes
 from cryptography.hazmat.primitives.asymmetric import padding
 
-def pwd_en_de_crypt(msg, mode, priv, pub):
+def pwd_en_de_crypt(msg, mode, pub):
 
-    privloc = priv
     publoc = pub
     if mode == 'encrypt':
-            with open(publoc, mode='rb') as pubfile:
-                pubdat = pubfile.read()
-            public_key = serialization.load_pem_public_key(pubdat)
+        with open(publoc, mode='rb') as pubfile:
+            pubdat = pubfile.read()
+        public_key = serialization.load_pem_public_key(pubdat)
+        _pw = getpass.getpass("Password to append (leave blank to skip): ")
+        if _pw:
+            buf = bytearray((msg + ' ' + _pw).encode('utf8'))
+        else:
+            buf = bytearray(msg.encode('utf8'))
+        del _pw
+        try:
             pwd = base64.b64encode(public_key.encrypt(
-                msg.encode('utf8'),
+                bytes(buf),
                 padding.PKCS1v15(),
             )).decode('ascii')
+        finally:
+            for i in range(len(buf)):
+                buf[i] = 0
     elif mode == 'decrypt':
-        with open(privloc, mode='rb') as privfile:
-            privdat = privfile.read()
-            private_key = serialization.load_pem_private_key(
-                privdat,
-                password=None,
-            )
-            pwd = private_key.decrypt(
-                base64.b64decode(msg),
-                padding.PKCS1v15(),
-            ).decode('utf-8')
-    
+        sys.exit(0)  # Decryption mode is not allowed on the CLI for security reasons.
+
     return pwd
 
 def main():
@@ -54,27 +55,15 @@ def main():
                 print(__doc__.strip())
                 return 0
             if opt[0] == '-d':
-                mode = 'decrypt'
-                if len(sys.argv) != 5:
-                    raise Exception('''Invalid arguments. Usage: python hvr_pwd_encrypt.py [-d] message priv_loc pub_loc''')
-                priv_loc_ok = os.access(sys.argv[3], os.F_OK | os.R_OK)
-                priv_loc = sys.argv[3]
-                pub_loc_ok = os.access(sys.argv[4], os.F_OK | os.R_OK)
-                pub_loc = sys.argv[4]
+                print("Decryption mode is not allowed on the CLI for security reasons.")   
     else:
         mode = 'encrypt'
-        priv_loc_ok = os.access(sys.argv[2], os.F_OK | os.R_OK)
-        priv_loc = sys.argv[2]
-        pub_loc_ok = os.access(sys.argv[3], os.F_OK | os.R_OK)
-        pub_loc = sys.argv[3]
-    if not priv_loc_ok or not pub_loc_ok:
-        if priv_loc_ok:
+        pub_loc_ok = os.access(sys.argv[2], os.F_OK | os.R_OK)
+        pub_loc = sys.argv[2]
+    if not pub_loc_ok:
+        if pub_loc_ok:
             raise FileNotFoundError("Public certificate not found or not accessible")
-        elif not priv_loc_ok and not pub_loc_ok:
-            raise FileNotFoundError("Certificates not found or not accessible")
-        else:
-            raise FileNotFoundError("Private certificate not found or not accessible")
-    return pwd_en_de_crypt(sys.argv[1], mode, priv_loc, pub_loc)
+    return pwd_en_de_crypt(sys.argv[1], mode, pub_loc)
 
 if __name__ == '__main__':
     result = main()

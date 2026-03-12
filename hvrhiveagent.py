@@ -475,13 +475,13 @@ def process_args(argv) -> Options:
     options.channel  = argv[2]
     options.location = argv[3]
     cmdargs = argv[4:]
-    opts, _ = getopt.getopt(cmdargs,"rd")
-    for opt, arg in opts:
+    opts, rename = getopt.getopt(cmdargs,"rd")
+    for opt, _ in opts:
         if opt == '-r':
             options.recreate_tables_on_refresh = True
         if opt == '-d':
-            if arg:
-                options.isdeleted = arg
+            if rename:
+                options.isdeleted = rename[0]
             else:
                 options.isdeleted = 'hvr_is_deleted'
 
@@ -696,7 +696,7 @@ def get_csv_format():
         if 'HeaderLine' in action['params'].keys():
             tbl_props = f"'skip.header.line.count' = '{action['params']['HeaderLine']}'"
         else:
-            tbl_props = f"'skip.header.line.count' = '0'" # If not set we assume no header line
+            tbl_props = f"'skip.header.line.count' = '1'" # If not set we assume header is on line 1
         if 'EscapeCharacter' in action['params'].keys():
             escape_char = action['params']['EscapeCharacter'].encode('unicode_escape').decode('ascii')
             if escape_char in escaping_dict:

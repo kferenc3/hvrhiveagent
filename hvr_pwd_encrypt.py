@@ -1,5 +1,5 @@
 """
-Command-line helper for encrypting or decrypting secrets with an RSA key pair.
+Command-line helper for encrypting secrets with an RSA key pair.
 
 Usage:
     python hvr_pwd_encrypt.py <message> <public_key_path>

@@ -152,6 +152,7 @@ class Options:
     recreate_tables_on_refresh = False
     connections = Connections()
     verify_ssl = CA_TRUSTSTORE_PATH
+    isdeleted = ''
     #locgroup = ''
     #agent_env = {}
     #dsn = None
@@ -182,7 +183,6 @@ class Options:
     #ignore_columns = []
     #incremental_load = False
     #insert_after_merge_dels_and_upds = False
-    #isdeleted = 'is_deleted'
     #line_separator = ''
     #load_burst_delay = None
     #merge_delay = None
@@ -475,10 +475,15 @@ def process_args(argv) -> Options:
     options.channel  = argv[2]
     options.location = argv[3]
     cmdargs = argv[4:]
-    opts, _ = getopt.getopt(cmdargs,"r")
+    opts, _ = getopt.getopt(cmdargs,"rd")
     for opt, arg in opts:
         if opt == '-r':
             options.recreate_tables_on_refresh = True
+        if opt == '-d':
+            if arg:
+                options.isdeleted = arg
+            else:
+                options.isdeleted = 'hvr_is_deleted'
 
     # Read HVR environment variables
     options.hvr_home   = os.getenv('HVR_HOME', '')
@@ -654,7 +659,15 @@ def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Tuple
 def insert_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
     #TODO error handling, making sure there are matching columns
     cols_for_insert = ", ".join([f"`{col}`" for col in src_cols.keys() if col in tgt_cols.keys()])
-    insert_stmt = f"INSERT INTO `{tgt_tbl}` SELECT {cols_for_insert} from `{src_tbl}`"
+
+    if options.isdeleted and options.isdeleted in tgt_cols:
+        insert_col_list = f"({cols_for_insert}, `{options.isdeleted}`)"
+        insert_select_list = f"{cols_for_insert}, false"
+    else:
+        insert_col_list = ""
+        insert_select_list = cols_for_insert
+    
+    insert_stmt = f"INSERT INTO `{tgt_tbl}` {insert_col_list} SELECT {insert_select_list} FROM `{src_tbl}`"
     
     return insert_stmt
 
@@ -744,7 +757,8 @@ def generate_column_dict(tbl_name: str, tbl_type: str, burst: bool = False) -> d
                 primary_keys.append(col)
 
     if not burst and tbl_type == 'internal':
-        pass
+        if options.isdeleted:
+            column_dict[options.isdeleted] = "boolean"
     else:
         #TODO metadata column custom naming, additional columns parsed from perository col properties
         column_dict['hvr_change_op'] = "int"
@@ -950,7 +964,7 @@ def archive_files(tbl):
             options.connections.hdfs.connection.move(src_path, dest_path)
 
 def table_exists(database, table_name):
-    options.connections.hive.cursor.execute(f"SHOW TABLES in `{database}` LIKE '{table_name}'")
+    options.connections.hive.cursor.execute(f"SHOW TABLES in `{database}` LIKE `{table_name}`")
     return options.connections.hive.cursor.fetchone() is not None
 
 def describe_table(database, table_name):
@@ -989,6 +1003,7 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
     TRUNCATE
     {  5, 't', "trunc",       "truncate" },    
     '''
+    # Determine keys, ON clause and columns for insert
     try:
         keys = options.table_keys[tgt_tbl]
     except KeyError:
@@ -1007,6 +1022,8 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
         LOGGER.warning(f"Missing key columns for merge condition: {missing_keys}. This may lead to incorrect merges if there are multiple records with the same key values.")
     if len(keys) == len([c for c in tgt_cols if not c.startswith('hvr_')]):
         LOGGER.warning(f"All columns are defined as keys for table `{tgt_tbl}`. This may lead to duplicate rows in the target.")
+    
+    # Stats for logging and to determine if a truncate occurred, which requires special handling
     options.connections.hive.cursor.execute(f"""
         SELECT
             COUNT(CASE WHEN `hvr_change_op` IN (0,10,20,30)          THEN 1 END),
@@ -1022,6 +1039,7 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
     options.connections.hive.cursor.execute("SET hive.auto.convert.join=false")
     options.connections.hive.cursor.execute("SET hive.auto.convert.join.noconditionaltask=false")
 
+    # If there is a truncate determine its sequence, otherwise prepare a delete
     if truncates > 0:
         options.connections.hive.cursor.execute(
             f"SELECT MAX(`hvr_change_sequence`) FROM `{src_tbl}` WHERE `hvr_change_op` = 5"
@@ -1029,37 +1047,107 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
         trunc_seq = options.connections.hive.cursor.fetchone()[0]
     else:
         trunc_seq = None
-        delete_merge = f"MERGE INTO `{tgt_tbl}` AS bas_ USING `{src_tbl}` \
-                    AS bur_ ON ({on_clause}) \
-                    WHEN MATCHED AND bur_.`hvr_change_op` IN (0,3,4,10,13,20,30) THEN DELETE"
+        if options.isdeleted:
+            delete_merge = f"MERGE INTO `{tgt_tbl}` AS bas_ \
+                    USING ( \
+                    SELECT * FROM ( \
+                        SELECT *, \
+                        ROW_NUMBER() OVER (PARTITION BY {key_partition} ORDER BY `hvr_change_sequence` DESC) AS rn \
+                        FROM `{src_tbl}` \
+                        WHERE `hvr_change_op` IN (0,3,4,10,13,20,30) \
+                    ) t WHERE rn = 1 \
+                ) AS bur_ ON ({on_clause}) \
+                WHEN MATCHED AND bur_.`hvr_change_op` IN (0,10,20,30) THEN UPDATE SET `{options.isdeleted}` = true \
+                WHEN MATCHED AND bur_.`hvr_change_op` IN (3,4,13) THEN DELETE"
+        else:
+            delete_merge = f"MERGE INTO `{tgt_tbl}` AS bas_ \
+                            USING ( \
+                            SELECT * FROM ( \
+                                SELECT *, \
+                                ROW_NUMBER() OVER (PARTITION BY {key_partition} ORDER BY `hvr_change_sequence` DESC) AS rn \
+                                FROM `{src_tbl}` \
+                                WHERE `hvr_change_op` IN (0,3,4,10,13,20,30) \
+                            ) t WHERE rn = 1 \
+                        ) AS bur_ ON ({on_clause}) \
+                        WHEN MATCHED THEN DELETE"
         LOGGER.debug(f"Executing: \n {delete_merge}")
         options.connections.hive.cursor.execute(delete_merge)
-        LOGGER.info(f"Integrated {dels+bef_upd} delete(s) for the table `{tgt_tbl}` ({dels} delete(s) and {bef_upd} before update(s))")
+        LOGGER.info(f"Integrated {dels} delete(s) for the table `{tgt_tbl}` ({dels} delete(s))")
     
     seq_filter = f"AND `hvr_change_sequence` > '{trunc_seq}'" if trunc_seq else ""
-    insert_stmt = f"INSERT INTO `{tgt_tbl}` \
-                    SELECT {cols_for_insert} FROM ( \
+    
+    # Refresh stats if there was a truncate, to only log post truncate changes
+    options.connections.hive.cursor.execute(f"""
+        SELECT
+            COUNT(CASE WHEN `hvr_change_op` IN (0,10,20,30)          THEN 1 END),
+            COUNT(CASE WHEN `hvr_change_op` IN (3,4,13)              THEN 1 END),
+            COUNT(CASE WHEN `hvr_change_op` IN (1,21,11,31,41,51)    THEN 1 END),
+            COUNT(CASE WHEN `hvr_change_op` IN (2,22,12,32,42,52)    THEN 1 END)
+        FROM {options.connections.hive.database}.`{src_tbl}`
+        WHERE 1=1
+        {seq_filter}
+        """)
+    dels, bef_upd, ins, aft_upd = options.connections.hive.cursor.fetchone()
+    
+    if options.isdeleted and options.isdeleted in tgt_cols:
+        insert_col_list = f"({cols_for_insert}, `{options.isdeleted}`)"
+        insert_select_list = f"{cols_for_insert}, false"
+    else:
+        insert_col_list = ""
+        insert_select_list = cols_for_insert
+    # Prepare insert statement optional filter on truncate sequence to only insert post truncate changes
+    insert_stmt = f"INSERT INTO `{tgt_tbl}` {insert_col_list}\
+                    SELECT {insert_select_list} FROM ( \
                         SELECT *, \
                             ROW_NUMBER() OVER (PARTITION BY {key_partition} ORDER BY `hvr_change_sequence` DESC) AS rn \
                             FROM `{src_tbl}` \
-                            WHERE `hvr_change_op` in (1, 21, 11, 31, 41, 51, 2, 22, 12, 32, 42, 52) \
-                            {seq_filter}\
+                            WHERE 1=1 \
+                            {seq_filter} \
                         ) latest \
-                    WHERE latest.rn = 1"
+                    WHERE latest.rn = 1 \
+                    AND `hvr_change_op` in (1, 21, 11, 31, 41, 51, 2, 22, 12, 32, 42, 52)"
 
+    # Execute truncate if needed
     if truncates > 0:
         options.connections.hive.cursor.execute(f"TRUNCATE TABLE `{tgt_tbl}`")
         LOGGER.info(f"Integrated {truncates} truncate for the table `{tgt_tbl}`.")
     
+    # Execute insert
+
     LOGGER.debug(f"Executing: \n {insert_stmt}")
     options.connections.hive.cursor.execute(insert_stmt)
     LOGGER.info(f"Integrated {ins+aft_upd} insert(s) for the table `{tgt_tbl}` ({ins} insert(s) and {aft_upd} after update(s))")
     
     if truncates > 0:
-        post_truncate_delete_merge = f"MERGE INTO `{tgt_tbl}` AS bas_ USING `{src_tbl}` \
-                    AS bur_ ON ({on_clause}) \
-                    WHEN MATCHED AND bur_.`hvr_change_op` IN (0,3,4,10,13,20,30) \
-                    AND bur_.`hvr_change_sequence` > '{trunc_seq}' THEN DELETE"
+        # Post truncate we only need to delete real deletes as before-updates are handled by the truncate
+        # In case a record was inserted and also updated post-truncate, again no need to delete the before insert as 
+        # only the after update will take effect due to the row_number logic in the insert statement.
+        if options.isdeleted:
+            post_truncate_delete_merge = f"MERGE INTO `{tgt_tbl}` AS bas_ \
+                        USING ( \
+                        SELECT * FROM ( \
+                            SELECT *, \
+                                ROW_NUMBER() OVER (PARTITION BY {key_partition} ORDER BY `hvr_change_sequence` DESC) AS rn\
+                            FROM `{src_tbl}` \
+                            WHERE `hvr_change_sequence` > '{trunc_seq}' \
+                        ) t \
+                        WHERE rn = 1 \
+                        AND `hvr_change_op` IN (0,10,20,30) \
+                        ) AS bur_ ON ({on_clause}) \
+                        WHEN MATCHED THEN UPDATE SET `{options.isdeleted}` = true"
+        else:
+            post_truncate_delete_merge = f"MERGE INTO `{tgt_tbl}` AS bas_ \
+                        USING ( \
+                        SELECT * FROM ( \
+                            SELECT *, \
+                                ROW_NUMBER() OVER (PARTITION BY {key_partition} ORDER BY `hvr_change_sequence` DESC) AS rn\
+                            FROM `{src_tbl}` \
+                            WHERE `hvr_change_sequence` > '{trunc_seq}' \
+                        ) t \
+                        WHERE rn = 1 \
+                        AND `hvr_change_op` IN (0,10,20,30) \
+                        ) AS bur_ ON ({on_clause}) \
+                        WHEN MATCHED THEN DELETE"
         LOGGER.debug(f"Executing: \n {post_truncate_delete_merge}")
         options.connections.hive.cursor.execute(post_truncate_delete_merge)
         LOGGER.info(f"Integrated {dels+bef_upd} delete(s) for the table `{tgt_tbl}` ({dels} delete(s) and {bef_upd} before update(s))")
@@ -1116,6 +1204,11 @@ def process_table(tbl, refr: bool = False, recreate: bool = False):
         if recreate:
             LOGGER.info(f"Agent was called with option `-r`. Table `{tbl}` will be dropped and recreated.")
             drop_and_recreate([ext_tbl_nm, int_tbl_nm], [create_stmt_ext, create_stmt_int])
+            # In case of refresh we also want to make sure the burst tables are recreated to prevent any issues if the next integrate runs
+            # Comparing definitions are not needed as that is done during the integrate cycles
+            _, ext_tbl_nm_b, create_stmt_ext_b = create_table(tbl, burst=True, internal=False)
+            _, int_tbl_nm_b, create_stmt_int_b = create_table(tbl, burst=True, internal=True)
+            drop_and_recreate([ext_tbl_nm_b, int_tbl_nm_b], [create_stmt_ext_b, create_stmt_int_b])
         else:
             compare_definition([ext_tbl_nm, int_tbl_nm], [create_stmt_ext, create_stmt_int], [column_dict_ext, column_dict_int])
     else:
@@ -1124,7 +1217,10 @@ def process_table(tbl, refr: bool = False, recreate: bool = False):
         compare_definition([ext_tbl_nm, int_tbl_nm], [create_stmt_ext, create_stmt_int], [column_dict_ext, column_dict_int])
 
     LOGGER.debug(f"Inserting data into '{int_tbl_nm}' from '{ext_tbl_nm}'")
-    if not recreate:
+    if refr and not recreate:
+        options.connections.hive.cursor.execute(f"TRUNCATE TABLE `{int_tbl_nm}`")
+        LOGGER.debug(f"Truncated table {int_tbl_nm} before insert")
+    if not refr:
         options.connections.hive.cursor.execute(f"TRUNCATE TABLE `{int_tbl_nm}`")
         LOGGER.debug(f"Truncated table {int_tbl_nm} before insert")
     options.connections.hive.cursor.execute(insert_data(ext_tbl_nm, int_tbl_nm, column_dict_ext, column_dict_int))
@@ -1173,6 +1269,9 @@ def main():
                     process_table(tbl, refr=False)
     finally:
         options.connections.hive.close_connection()
+        # if options.tables:
+        #     for tbl in options.tables:
+        #         archive_files(tbl)
     
 if __name__ == "__main__":
     if sys.argv[1] in ['refr_write_end', 'integ_end']:

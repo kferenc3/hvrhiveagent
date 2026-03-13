@@ -1173,7 +1173,7 @@ def compare_definition(tbls: List[str], create_stmts: List[str], col_dicts: List
             db_cols = describe_table(options.connections.hive.database, t)
             for col, dtype in db_cols.items():
                 if col in col_dicts[tbls.index(t)].keys():
-                    if dtype == col_dicts[tbls.index(t)][col]:
+                    if dtype == col_dicts[tbls.index(t)][col].split(' ')[0]: # Compare only the base data type, ignore additional attributes like NOT NULL for this check
                         continue
                     else:
                         LOGGER.info(f"Table {t} has to be dropped an recreated due to data type mismatch")

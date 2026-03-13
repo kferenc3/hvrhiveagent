@@ -651,7 +651,7 @@ def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Tuple
     for key, val in col_dict.items():
         crt_stmt += f"`{key}` {val}, \n"
     if primary_keys:
-        crt_stmt += f"CONSTRAINT pk_{tbl} PRIMARY KEY ({', '.join(f'`{k}`' for k in primary_keys)}) DISABLE NOVALIDATE\n"
+        crt_stmt += f"CONSTRAINT pk_{tbl_name} PRIMARY KEY ({', '.join(f'`{k}`' for k in primary_keys)}) DISABLE NOVALIDATE\n"
     crt_stmt = crt_stmt.rstrip(", \n") + crt_end
 
     return col_dict, tbl_name, crt_stmt
@@ -964,7 +964,7 @@ def archive_files(tbl):
             options.connections.hdfs.connection.move(src_path, dest_path)
 
 def table_exists(database, table_name):
-    options.connections.hive.cursor.execute(f"SHOW TABLES in `{database}` LIKE `{table_name}`")
+    options.connections.hive.cursor.execute(f"SHOW TABLES in `{database}` LIKE '{table_name}'")
     return options.connections.hive.cursor.fetchone() is not None
 
 def describe_table(database, table_name):
@@ -1016,7 +1016,7 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
             f"Cannot build MERGE ON clause for `{tgt_tbl}`: "
             f"no valid key columns found in both src and tgt"
         )
-    key_partition = ", ".join(f"`{k}`" for k in keys)
+    key_partition = ", ".join(f"`{k}`" for k in keys if k != 'hvr_change_sequence')
     missing_keys = [k for k in keys if (k not in tgt_cols or k not in src_cols) and not k.startswith('hvr_')]
     if missing_keys:
         LOGGER.warning(f"Missing key columns for merge condition: {missing_keys}. This may lead to incorrect merges if there are multiple records with the same key values.")

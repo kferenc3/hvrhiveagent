@@ -147,6 +147,7 @@ class Options:
     partition_keys = ''
     files = ''
     tables = []
+    table_base_names = []
     columns = []
     table_keys = {}
     recreate_tables_on_refresh = False
@@ -492,6 +493,7 @@ def process_args(argv) -> Options:
     options.hub        = os.getenv('HVR_HUB', 'hvrhub')
     options.files      = os.getenv('HVR_FILE_NAMES', '').split(':')
     options.tables     = os.getenv('HVR_TBL_NAMES', '').split(':')
+    options.table_base_names = os.getenv('HVR_BASE_NAMES', '').split(':')
     if len(options.tables) != len(os.getenv('HVR_TBL_KEYS', '').split(':')):
         LOGGER.warning("The number of tables and table keys provided do not match.")
     options.table_keys = {tbl: keys.split(',') for tbl, keys in zip(options.tables, os.getenv('HVR_TBL_KEYS', '').split(':'))}
@@ -579,6 +581,7 @@ def _ideal_bucket_count(tbl: str) -> int:
 
 def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Tuple[Dict[str, str], str, str]:
     # TODO: __x and __bx are essentially the same. Currently the burst logic is not separated on the external layer
+    
     if not internal and not burst:
         suffix = "__x"
     elif internal and not burst:
@@ -587,7 +590,12 @@ def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Tuple
         suffix = "__bx"
     elif internal and burst:
         suffix = "__b"
-    tbl_name = f"{tbl}{suffix}"
+    if options.table_base_names[options.tables.index(tbl)] != tbl:
+        LOGGER.debug(f"Base name for table {tbl} is {options.table_base_names[options.tables.index(tbl)]}")
+        tbl_name = f"{options.table_base_names[options.tables.index(tbl)]}{suffix}"
+    else:
+        tbl_name = f"{tbl}{suffix}"
+    
     crt_start = "EXTERNAL " if not internal else ""
     crt_stmt = f"CREATE {crt_start}TABLE `{tbl_name}` (\n"
     crt_end = ""

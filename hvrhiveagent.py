@@ -17,6 +17,10 @@
 #
 # OPTIONS
 #     -r - create (re-create tables during refresh)
+#     -d [column name] - turn on soft-delete mode. The name of the soft-delete column is an optional argument. The default is `hvr_is_deleted`
+#     -t [column name] - add integ_timestamp column to the target table. The name of the column is an optional argument. The default value is `hvr_change_time`
+#     WARNING! -d and -t should be added as separate flags. Combined short flags (e.g.: -rdt) could lead to unexpected results.
+#      
 #
 # ENVIRONMENT VARIABLES
 #     The following environment variables are required for correct operation of
@@ -24,7 +28,7 @@
 #       
 #     HVR_HIVEAGENT_TRACE (optional)
 #         Enables tracing of the AgentPlugin
-#           0 - No tracing. Only basic information are logged (default)
+#           0 - Info level tracing. Only basic information are logged (default)
 #           1 - Warnings are logged in addition to level 0
 #           2 - Detailed debug level tracing
 #
@@ -53,10 +57,10 @@
 #     HVR_HIVEAGENT_HIVECONNECT
 #        Base64 text returned by `hvr_pwd_encrypt.py`. 
 #        Decrypts to `host port database username [password]` where password is optional. 
-#        Host should be `zookeper`` if the service discovery is zookeeper
+#        Host should be `zookeper` if the service discovery is zookeeper
 #
 #     HVR_HIVEAGENT_ZOOKEEPER
-#        Comma separated list of zookeeper hosts used when `zookeeper` is provided as hive host in the hivconnect string.
+#        Comma separated list of zookeeper hosts used when `zookeeper` is provided as hive host in the hive connect string.
 #        E.g.: host1:port,host2:2181,host3:2181
 #
 #     HDFS_HOST (mandatory)
@@ -81,6 +85,7 @@ import time
 import json
 import posixpath
 import getopt
+import argparse
 import random
 import math
 from urllib import parse
@@ -154,6 +159,7 @@ class Options:
     connections = Connections()
     verify_ssl = CA_TRUSTSTORE_PATH
     isdeleted = ''
+    integ_tstamp = ''
     #locgroup = ''
     #agent_env = {}
     #dsn = None
@@ -476,15 +482,23 @@ def process_args(argv) -> Options:
     options.channel  = argv[2]
     options.location = argv[3]
     cmdargs = argv[4:]
-    opts, rename = getopt.getopt(cmdargs,"rd")
-    for opt, _ in opts:
-        if opt == '-r':
-            options.recreate_tables_on_refresh = True
-        if opt == '-d':
-            if rename:
-                options.isdeleted = rename[0]
-            else:
-                options.isdeleted = 'hvr_is_deleted'
+    parser = argparse.ArgumentParser()
+    parser.add_argument('-r', action='store_true')
+    parser.add_argument('-d', nargs='?', const=True, default=None)
+    parser.add_argument('-t', nargs='?', const=True, default=None)
+    args = parser.parse_args(cmdargs)
+    
+    options.recreate_tables_on_refresh = args.r
+
+    if isinstance(args.d, str):
+        options.isdeleted = args.d
+    elif args.d:
+        options.isdeleted = 'hvr_is_deleted'
+    
+    if isinstance(args.t, str):
+        options.integ_tstamp = args.t
+    elif args.t:
+        options.integ_tstamp = 'hvr_change_time'
 
     # Read HVR environment variables
     options.hvr_home   = os.getenv('HVR_HOME', '')
@@ -667,14 +681,25 @@ def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Tuple
 def insert_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
     #TODO error handling, making sure there are matching columns
     cols_for_insert = ", ".join([f"`{col}`" for col in src_cols.keys() if col in tgt_cols.keys()])
+    
+    extra_cols = []
+    extra_vals = []
 
     if options.isdeleted and options.isdeleted in tgt_cols:
-        insert_col_list = f"({cols_for_insert}, `{options.isdeleted}`)"
-        insert_select_list = f"{cols_for_insert}, false"
-    else:
-        insert_col_list = ""
-        insert_select_list = cols_for_insert
+        extra_cols.append(f"`{options.isdeleted}`")
+        extra_vals.append("false")
     
+    if options.integ_tstamp and options.integ_tstamp in tgt_cols:
+        extra_cols.append(f"`{options.integ_tstamp}`")
+        extra_vals.append(f"`hvr_change_time`")
+    
+    if extra_cols:
+        insert_col_list = f"({cols_for_insert}, {', '.join(extra_cols)})"
+        insert_select_list = f"({cols_for_insert}, {', '.join(extra_vals)})"
+    else:
+        insert_col_list = cols_for_insert
+        insert_select_list = cols_for_insert
+
     insert_stmt = f"INSERT INTO `{tgt_tbl}` {insert_col_list} SELECT {insert_select_list} FROM `{src_tbl}`"
     
     return insert_stmt
@@ -767,6 +792,8 @@ def generate_column_dict(tbl_name: str, tbl_type: str, burst: bool = False) -> d
     if not burst and tbl_type == 'internal':
         if options.isdeleted:
             column_dict[options.isdeleted] = "boolean"
+        if options.integ_tstamp:
+            column_dict[options.integ_tstamp] = "timestamp"
     else:
         #TODO metadata column custom naming, additional columns parsed from perository col properties
         column_dict['hvr_change_op'] = "int"
@@ -1050,12 +1077,16 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
     # If there is a truncate determine its sequence, otherwise prepare a delete
     if truncates > 0:
         options.connections.hive.cursor.execute(
-            f"SELECT MAX(`hvr_change_sequence`) FROM `{src_tbl}` WHERE `hvr_change_op` = 5"
+            f"SELECT MAX(`hvr_change_sequence`) FROM {options.connections.hive.database}.`{src_tbl}` WHERE `hvr_change_op` = 5"
         )
         trunc_seq = options.connections.hive.cursor.fetchone()[0]
     else:
         trunc_seq = None
         if options.isdeleted:
+            set_clauses = [f"`{options.isdeleted}` = true"]
+            if options.integ_tstamp:
+                set_clauses.append(f"`{options.integ_tstamp}` = bur_.`hvr_change_time`")
+            set_clause = ", ".join(set_clauses)
             delete_merge = f"MERGE INTO `{tgt_tbl}` AS bas_ \
                     USING ( \
                     SELECT * FROM ( \
@@ -1065,7 +1096,7 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
                         WHERE `hvr_change_op` IN (0,3,4,10,13,20,30) \
                     ) t WHERE rn = 1 \
                 ) AS bur_ ON ({on_clause}) \
-                WHEN MATCHED AND bur_.`hvr_change_op` IN (0,10,20,30) THEN UPDATE SET `{options.isdeleted}` = true \
+                WHEN MATCHED AND bur_.`hvr_change_op` IN (0,10,20,30) THEN UPDATE SET {set_clause} \
                 WHEN MATCHED AND bur_.`hvr_change_op` IN (3,4,13) THEN DELETE"
         else:
             delete_merge = f"MERGE INTO `{tgt_tbl}` AS bas_ \
@@ -1097,12 +1128,24 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
         """)
     dels, bef_upd, ins, aft_upd = options.connections.hive.cursor.fetchone()
     
+    extra_cols = []
+    extra_vals = []
+
     if options.isdeleted and options.isdeleted in tgt_cols:
-        insert_col_list = f"({cols_for_insert}, `{options.isdeleted}`)"
-        insert_select_list = f"{cols_for_insert}, false"
+        extra_cols.append(f"`{options.isdeleted}`")
+        extra_vals.append("false")
+    
+    if options.integ_tstamp and options.integ_tstamp in tgt_cols:
+        extra_cols.append(f"`{options.integ_tstamp}`")
+        extra_vals.append(f"`hvr_change_time`")
+    
+    if extra_cols:
+        insert_col_list = f"({cols_for_insert}, {', '.join(extra_cols)})"
+        insert_select_list = f"({cols_for_insert}, {', '.join(extra_vals)})"
     else:
-        insert_col_list = ""
+        insert_col_list = cols_for_insert
         insert_select_list = cols_for_insert
+    
     # Prepare insert statement optional filter on truncate sequence to only insert post truncate changes
     insert_stmt = f"INSERT INTO `{tgt_tbl}` {insert_col_list}\
                     SELECT {insert_select_list} FROM ( \
@@ -1131,6 +1174,10 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
         # In case a record was inserted and also updated post-truncate, again no need to delete the before insert as 
         # only the after update will take effect due to the row_number logic in the insert statement.
         if options.isdeleted:
+            set_clauses = [f"`{options.isdeleted}` = true"]
+            if options.integ_tstamp:
+                set_clauses.append(f"`{options.integ_tstamp}` = bur_.`hvr_change_time`")
+            set_clause = ", ".join(set_clauses)
             post_truncate_delete_merge = f"MERGE INTO `{tgt_tbl}` AS bas_ \
                         USING ( \
                         SELECT * FROM ( \
@@ -1142,7 +1189,7 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
                         WHERE rn = 1 \
                         AND `hvr_change_op` IN (0,10,20,30) \
                         ) AS bur_ ON ({on_clause}) \
-                        WHEN MATCHED THEN UPDATE SET `{options.isdeleted}` = true"
+                        WHEN MATCHED THEN UPDATE SET {set_clause}"
         else:
             post_truncate_delete_merge = f"MERGE INTO `{tgt_tbl}` AS bas_ \
                         USING ( \
@@ -1260,7 +1307,6 @@ def main():
             if options.staging_hvr != '':
                     LOGGER.debug(f"Staging HVR location set to: {options.staging_hvr}")
             LOGGER.debug(f"File names: {options.files}")
-
             
             archive_stale_files()
 

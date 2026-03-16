@@ -84,7 +84,7 @@ import logging
 import time
 import json
 import posixpath
-import getopt
+import shlex
 import argparse
 import random
 import math
@@ -481,7 +481,9 @@ def process_args(argv) -> Options:
     options.mode     = argv[1]
     options.channel  = argv[2]
     options.location = argv[3]
-    cmdargs = argv[4:]
+    cmdargs = []
+    for arg in argv[4:]:
+        cmdargs.extend(shlex.split(arg))
     parser = argparse.ArgumentParser()
     parser.add_argument('-r', action='store_true')
     parser.add_argument('-d', nargs='?', const=True, default=None)
@@ -695,13 +697,13 @@ def insert_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
     
     if extra_cols:
         insert_col_list = f"({cols_for_insert}, {', '.join(extra_cols)})"
-        insert_select_list = f"({cols_for_insert}, {', '.join(extra_vals)})"
+        insert_select_list = f"{cols_for_insert}, {', '.join(extra_vals)}"
     else:
-        insert_col_list = cols_for_insert
+        insert_col_list = f"({cols_for_insert})"
         insert_select_list = cols_for_insert
 
     insert_stmt = f"INSERT INTO `{tgt_tbl}` {insert_col_list} SELECT {insert_select_list} FROM `{src_tbl}`"
-    
+    LOGGER.debug(f"{insert_stmt}")
     return insert_stmt
 
 def get_csv_format():
@@ -1141,9 +1143,9 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
     
     if extra_cols:
         insert_col_list = f"({cols_for_insert}, {', '.join(extra_cols)})"
-        insert_select_list = f"({cols_for_insert}, {', '.join(extra_vals)})"
+        insert_select_list = f"{cols_for_insert}, {', '.join(extra_vals)}"
     else:
-        insert_col_list = cols_for_insert
+        insert_col_list = f"({cols_for_insert})"
         insert_select_list = cols_for_insert
     
     # Prepare insert statement optional filter on truncate sequence to only insert post truncate changes

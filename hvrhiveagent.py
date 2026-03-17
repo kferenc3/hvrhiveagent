@@ -150,6 +150,7 @@ class Options:
     staging_db = ''
     distribution_keys = ''
     partition_keys = ''
+    default_partition = True
     files = ''
     tables = []
     table_base_names = []
@@ -486,11 +487,13 @@ def process_args(argv) -> Options:
         cmdargs.extend(shlex.split(arg))
     parser = argparse.ArgumentParser()
     parser.add_argument('-r', action='store_true')
+    parser.add_argument('-p', action='store_true')
     parser.add_argument('-d', nargs='?', const=True, default=None)
     parser.add_argument('-t', nargs='?', const=True, default=None)
     args = parser.parse_args(cmdargs)
     
     options.recreate_tables_on_refresh = args.r
+    options.default_partition = args.p
 
     if isinstance(args.d, str):
         options.isdeleted = args.d
@@ -595,6 +598,14 @@ def _ideal_bucket_count(tbl: str) -> int:
     )
     return count
 
+def has_default_partition(tbl: str) -> bool:
+    """Returns True if this table uses the default partition_date column."""
+    if options.partition_keys:
+        for pk in options.partition_keys.split(';'):
+            if pk.startswith(f"{tbl}:"):
+                return False  # table has a manual override
+    return bool(options.default_partition)
+
 def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Tuple[Dict[str, str], str, str]:
     # TODO: __x and __bx are essentially the same. Currently the burst logic is not separated on the external layer
     
@@ -639,10 +650,17 @@ def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Tuple
             if part_key_str != "":
                 crt_end += f")\nPARTITIONED BY ({part_key_str.rstrip(', ')})\nCLUSTERED BY ("
             else:
-                LOGGER.warning(f"No partition keys found for table {tbl}, skipping partitioning")
-                crt_end += f")\nCLUSTERED BY ("
+                if options.default_partition:
+                    LOGGER.info(f"No manual partition key override for table {tbl}, partitioning by default 'partition_date' column.")
+                    crt_end += f")\nPARTITIONED BY (`partition_date` DATE)\nCLUSTERED BY ("
+                else:
+                    crt_end += f")\nCLUSTERED BY ("
         else:
-            crt_end += f")\nCLUSTERED BY ("
+            if options.default_partition:
+                LOGGER.info(f"No manual partition key override for table {tbl}, partitioning by default 'partition_date' column.")
+                crt_end += f")\nPARTITIONED BY (`partition_date` DATE)\nCLUSTERED BY ("
+            else:
+                crt_end += f")\nCLUSTERED BY ("
         if options.distribution_keys != '':
             dist_keys = []
             dist_key_list = options.distribution_keys.split(';')
@@ -695,6 +713,10 @@ def insert_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
         extra_cols.append(f"`{options.integ_tstamp}`")
         extra_vals.append(f"`hvr_change_time`")
     
+    if has_default_partition(tgt_tbl):
+        extra_cols.append(f"`partition_date`")
+        extra_vals.append(f"CAST(`hvr_change_time` AS DATE)")
+
     if extra_cols:
         insert_col_list = f"({cols_for_insert}, {', '.join(extra_cols)})"
         insert_select_list = f"{cols_for_insert}, {', '.join(extra_vals)}"
@@ -1141,6 +1163,10 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
         extra_cols.append(f"`{options.integ_tstamp}`")
         extra_vals.append(f"`hvr_change_time`")
     
+    if has_default_partition(tgt_tbl):
+        extra_cols.append(f"`partition_date`")
+        extra_vals.append(f"CAST(`hvr_change_time` AS DATE)")
+
     if extra_cols:
         insert_col_list = f"({cols_for_insert}, {', '.join(extra_cols)})"
         insert_select_list = f"{cols_for_insert}, {', '.join(extra_vals)}"

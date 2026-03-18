@@ -7,7 +7,7 @@
 #
 # SYNOPSIS
 #     as agent
-#     python hvrhiveagent.py mode chn loc agrs
+#     python hvrhiveagent.py mode chn loc args
 #   
 # DESCRIPTION
 #     This script can be used to refresh and integrate data into HIVE ACID tables from HDFS.
@@ -17,6 +17,8 @@
 #
 # OPTIONS
 #     -r - create (re-create tables during refresh)
+#     -p - use 'partition_date' as the default partitioning column. If this is set an additional column is added to the target with values derived from hvr_integ_tstamp
+#          This can be overridden for some (or all) tables using the HVR_HIVEAGENT_PARTKEYS variable
 #     -d [column name] - turn on soft-delete mode. The name of the soft-delete column is an optional argument. The default is `hvr_is_deleted`
 #     -t [column name] - add integ_timestamp column to the target table. The name of the column is an optional argument. The default value is `hvr_change_time`
 #     WARNING! -d and -t should be added as separate flags. Combined short flags (e.g.: -rdt) could lead to unexpected results.
@@ -28,8 +30,8 @@
 #       
 #     HVR_HIVEAGENT_TRACE (optional)
 #         Enables tracing of the AgentPlugin
-#           0 - Info level tracing. Only basic information are logged (default)
-#           1 - Warnings are logged in addition to level 0
+#           0 - Tracing is off. Only ERRORS and WARNINGS are displayed (default)
+#           1 - Info level messages are also logged
 #           2 - Detailed debug level tracing
 #
 #     HVR_HIVEAGENT_HVRCONNECT (mandatory)
@@ -48,16 +50,16 @@
 #            
 #     HVR_HIVEAGENT_DISTKEYS
 #         Key-pair values of distribution keys for each table. Tables are separated by ';', keys by ','
-#         E.g.: tbl2:key1,key2;tbl2:key1,key2,key3
+#         E.g.: tbl1:key1,key2;tbl2:key1,key2,key3
 #
 #     HVR_HIVEAGENT_PARTKEYS
 #         Key-pair values of partition keys for each table. Tables are separated by ';', keys by ','
-#         E.g.: tbl2:key1,key2;tbl2:key1,key2,key3
+#         E.g.: tbl1:key1,key2;tbl2:key1,key2,key3
 #
 #     HVR_HIVEAGENT_HIVECONNECT
 #        Base64 text returned by `hvr_pwd_encrypt.py`. 
 #        Decrypts to `host port database username [password]` where password is optional. 
-#        Host should be `zookeper` if the service discovery is zookeeper
+#        Host should be `zookeeper` if the service discovery is zookeeper
 #
 #     HVR_HIVEAGENT_ZOOKEEPER
 #        Comma separated list of zookeeper hosts used when `zookeeper` is provided as hive host in the hive connect string.
@@ -68,9 +70,18 @@
 # 
 #     HDFS_PORT (mandatory)
 #       HDFS port number
+# 
+#     HVR_ENCRYPT_PRIVKEY
+#       Private key path
+# 
+#     HVR_ENCRYPY_PUBKEY
+#       Public key path
 #
+#     HVR_FILE_LOC, HVR_FILE_NAMES, HVR_TBL_NAMES, HVR_BASE_NAMES, HVR_TBL_KEYS
+#       Standard HVR environment variables provided automatically during runtime.
+# 
 # CHANGE_LOG
-#     99/99/2025 FK: Initial release
+#     18/03/2026 FK: Initial release
 #
 ################################################################################
 
@@ -491,6 +502,7 @@ def process_args(argv) -> Options:
         LOGGER.error("Usage: hvrhiveagent.py mode chn loc [args]")
         raise ValueError("Not enough arguments provided")
 
+    # Parsing command-line arguments
     options.mode     = argv[1]
     options.channel  = argv[2]
     options.location = argv[3]
@@ -516,8 +528,15 @@ def process_args(argv) -> Options:
         options.integ_tstamp = args.t
     elif args.t:
         options.integ_tstamp = 'hvr_change_time'
-
-    # Read HVR environment variables
+    
+    # Setting log level
+    if options.trace < 0 or options.trace > 2:
+        options.trace = 0
+        LOGGER.info("Invalid HVR_HIVEAGENT_TRACE value, using 0 (no tracing)")
+    LOGGER.setLevel(LOG_LEVELS.get(options.trace, "WARNING"))
+    LOGGER.info(f"hvrhiveagent v{VERSION} starting")
+    
+    # Read (HVR) environment variables and set runtime options
     options.hvr_home   = os.getenv('HVR_HOME', '')
     options.hvr_config = os.getenv('HVR_CONFIG', '')
     options.hvr_tmp    = os.getenv('HVR_TMP', '/tmp')
@@ -551,10 +570,6 @@ def process_args(argv) -> Options:
         else:
             options.verify_ssl = CA_TRUSTSTORE_PATH
             # options.verify_ssl = False # DEBUG ONLY
-    if options.trace < 0 or options.trace > 2:
-        options.trace = 0
-        LOGGER.info("Invalid HVR_HIVEAGENT_TRACE value, using 0 (no tracing)")
-    LOGGER.setLevel(LOG_LEVELS.get(options.trace, "WARNING"))
 
     if not options.tables or options.tables == ['']:
         # To avoid unnecessary connections when there are no tables to process in the cycle
@@ -727,9 +742,13 @@ def insert_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
         extra_vals.append("false")
     
     if options.integ_tstamp and options.integ_tstamp in tgt_cols:
+        # Source column is always hvr_change_time in the burst table;
+        # options.integ_tstamp is the configurable name on the target side
         extra_cols.append(f"`{options.integ_tstamp}`")
         extra_vals.append(f"`hvr_change_time`")
     
+    # Insert is performed either on the main target or the internal burst.
+    # The strip is necessary as the column info in the repository is stored on the main table
     if has_default_partition(tgt_tbl.removesuffix('__b')):
         extra_cols.append(f"`partition_date`")
         extra_vals.append(f"CAST(`hvr_change_time` AS DATE)")
@@ -1105,9 +1124,13 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
         """)
     dels, bef_upd, ins, aft_upd, truncates = options.connections.hive.cursor.fetchone()
 
-    #Temporary - Most likely this is not needed on a properly configured HIVE db
-    options.connections.hive.cursor.execute("SET hive.auto.convert.join=false")
-    options.connections.hive.cursor.execute("SET hive.auto.convert.join.noconditionaltask=false")
+    #################################################################################################
+    # Temporary                                                                                      #
+    # Disable map-join optimization to prevent OOM during MERGE on large burst tables.              #
+    # Remove once the cluster is tuned with sufficient memory for broadcast joins.                  #
+    options.connections.hive.cursor.execute("SET hive.auto.convert.join=false")                     #
+    options.connections.hive.cursor.execute("SET hive.auto.convert.join.noconditionaltask=false")   #  
+    #################################################################################################
 
     # If there is a truncate determine its sequence, otherwise prepare a delete
     if truncates > 0:
@@ -1174,6 +1197,7 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
         extra_cols.append(f"`{options.integ_tstamp}`")
         extra_vals.append(f"`hvr_change_time`")
     
+    # No suffix removal is needed here compared to the insert as merge is always done on the main target
     if has_default_partition(tgt_tbl):
         extra_cols.append(f"`partition_date`")
         extra_vals.append(f"CAST(`hvr_change_time` AS DATE)")
@@ -1311,20 +1335,27 @@ def process_table(tbl, refr: bool = False, recreate: bool = False):
         compare_definition([ext_tbl_nm, int_tbl_nm], [create_stmt_ext, create_stmt_int], [column_dict_ext, column_dict_int])
 
     LOGGER.debug(f"Inserting data into '{int_tbl_nm}' from '{ext_tbl_nm}'")
+
+    # Truncate burst/internal table before loading:
+    # - On refresh (no recreate): internal table already exists and may have leftover data
+    # - On integrate: burst table must be clean before loading from external
     if refr and not recreate:
         options.connections.hive.cursor.execute(f"TRUNCATE TABLE `{int_tbl_nm}`")
         LOGGER.debug(f"Truncated table {int_tbl_nm} before insert")
     if not refr:
         options.connections.hive.cursor.execute(f"TRUNCATE TABLE `{int_tbl_nm}`")
         LOGGER.debug(f"Truncated table {int_tbl_nm} before insert")
+    
     options.connections.hive.cursor.execute(insert_data(ext_tbl_nm, int_tbl_nm, column_dict_ext, column_dict_int))
     LOGGER.info(f"Data inserted into '{int_tbl_nm}'")
+    
     if not refr:
         LOGGER.info(f"Merging data from {int_tbl_nm} into {tbl}")
         if not table_exists(options.connections.hive.database, tbl):
             raise ValueError(f"Target base table {tbl} doesn't exist.")
         base_cols = describe_table(options.connections.hive.database, tbl)
         merge_data(int_tbl_nm, tbl, column_dict_int, base_cols)
+    
     LOGGER.info(f"Archiving files on HDFS")
     archive_files(tbl)
 

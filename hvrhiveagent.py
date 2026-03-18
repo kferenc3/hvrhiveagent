@@ -105,8 +105,8 @@ load_dotenv()
 LOGGER = logging.getLogger("hvrhiveagent")
 formatter = logging.Formatter("%(name)s - %(levelname)s - %(lineno)d - %(message)s ")
 LOG_LEVELS = {
-        0: "INFO",                    # Default. Status messages only
-        1: "WARNING",
+        0: "WARNING", # Default. Warnings and Errors only
+        1: "INFO",
         2: "DEBUG",
     }
 console_handler = logging.StreamHandler(sys.stdout)
@@ -225,28 +225,33 @@ class BaseClient:
         raise NotImplementedError
     
     def pwd_en_de_crypt(self, msg, mode):
-        #TODO proper error handling
         privloc = os.environ.get('HVR_ENCRYPT_PRIVKEY')
         publoc = os.environ.get('HVR_ENCRYPT_PUBKEY')
         if mode == 'encrypt':
-            with open(publoc, mode='rb') as pubfile:
-                pubdat = pubfile.read()
-            public_key = serialization.load_pem_public_key(pubdat)
-            pwd = base64.b64encode(public_key.encrypt(
-                msg.encode('utf8'),
-                padding.PKCS1v15(),
-            )).decode('ascii')
-        elif mode == 'decrypt':
-            with open(privloc, mode='rb') as privfile:
-                privdat = privfile.read()
-                private_key = serialization.load_pem_private_key(
-                    privdat,
-                    password=None,
-                )
-                pwd = private_key.decrypt(
-                    base64.b64decode(msg),
+            try:
+                with open(publoc, mode='rb') as pubfile:
+                    pubdat = pubfile.read()
+                public_key = serialization.load_pem_public_key(pubdat)
+                pwd = base64.b64encode(public_key.encrypt(
+                    msg.encode('utf8'),
                     padding.PKCS1v15(),
-                ).decode('utf-8')
+                )).decode('ascii')
+            except TypeError:
+                LOGGER.error(f"Unable to open public key at {publoc}.")
+        elif mode == 'decrypt':
+            try:
+                with open(privloc, mode='rb') as privfile:
+                    privdat = privfile.read()
+                    private_key = serialization.load_pem_private_key(
+                        privdat,
+                        password=None,
+                    )
+                    pwd = private_key.decrypt(
+                        base64.b64decode(msg),
+                        padding.PKCS1v15(),
+                    ).decode('utf-8')
+            except TypeError:
+                LOGGER.error(f"Unable to open private key at {privloc}.")
         return pwd
 
 class HvrClient(BaseClient):
@@ -435,26 +440,33 @@ class HiveClient(BaseClient):
             zookeper_hosts = os.environ.get('HVR_HIVEAGENT_ZOOKEEPER', '')
             if zookeper_hosts == '':
                 raise ValueError("Zookeeper has been added as host, but HVR_HIVEAGENT_ZOOKEEPER environment variable is not set")
-            zk = KazooClient(hosts=zookeper_hosts, read_only=True)
-            zk.start()
-            # servers = [hiveserver2.split(';')[0].split('=')[1].split(':') 
-                    # for hiveserver2 
-                    # in zk.get_children(path='hiveserver2')]
-            uris = []
-            for c in zk.get_children(path='hiveserver2'):
-                uris.extend(v for k,v in [x.split('=') for x in zk.get(path=f'hiveserver2/{c}')[0].decode('utf-8').split(';')] if k == 'hive.server2.instance.uri')
-            zk.stop()
-            LOGGER.info(f"Discovered HiveServer2 URIs from Zookeeper: {uris}")
-            servers = []
-            for uri in uris:
-                parsed = parse.urlparse(uri)
-                if not parsed.hostname:
-                    parsed = uri.split(':')
-                    servers.append([parsed[0], int(parsed[1])])
-                else:
-                    servers.append([parsed.hostname, parsed.port])
-            LOGGER.info(f"HiveServer2 servers from Zookeeper: {servers}")
-            result["host"], result["port"] = random.choice(servers)
+            zk = None
+            try:
+                zk = KazooClient(hosts=zookeper_hosts, read_only=True)
+                zk.start()
+                # servers = [hiveserver2.split(';')[0].split('=')[1].split(':') 
+                        # for hiveserver2 
+                        # in zk.get_children(path='hiveserver2')]
+                uris = []
+                for c in zk.get_children(path='hiveserver2'):
+                    uris.extend(v for k,v in [x.split('=') for x in zk.get(path=f'hiveserver2/{c}')[0].decode('utf-8').split(';')] if k == 'hive.server2.instance.uri')
+                LOGGER.info(f"Discovered HiveServer2 URIs from Zookeeper: {uris}")
+                servers = []
+                for uri in uris:
+                    parsed = parse.urlparse(uri)
+                    if not parsed.hostname:
+                        parsed = uri.split(':')
+                        servers.append([parsed[0], int(parsed[1])])
+                    else:
+                        servers.append([parsed.hostname, parsed.port])
+                LOGGER.info(f"HiveServer2 servers from Zookeeper: {servers}")
+                result["host"], result["port"] = random.choice(servers)
+            except Exception as e:
+                LOGGER.error(f"Unexpected exception during extraction of server details from Zookeeper: {e}")
+                raise e
+            finally:
+                if zk is not None:
+                    zk.stop()
         else:
             result["host"] = host
         try:
@@ -476,7 +488,7 @@ class HdfsClient():
 def process_args(argv) -> Options:
     options = Options()
     if len(argv) < 4:
-        LOGGER.error("Usage: hvrhiveagent.py mode loc chn [args]")
+        LOGGER.error("Usage: hvrhiveagent.py mode chn loc [args]")
         raise ValueError("Not enough arguments provided")
 
     options.mode     = argv[1]
@@ -527,7 +539,12 @@ def process_args(argv) -> Options:
     options.hvr_connect_string = os.getenv('HVR_HIVEAGENT_HVRCONNECT', '')
     options.hive_connect_string = os.getenv('HVR_HIVEAGENT_HIVECONNECT', '')
     try:
-        options.verify_ssl = False if int(os.getenv('HVR_HIVEAGENT_VERIFYSSL', '1')) == 0 else True
+        if int(os.getenv('HVR_HIVEAGENT_VERIFYSSL', '')) == 0:
+            options.verify_ssl = False
+        elif int(os.getenv('HVR_HIVEAGENT_VERIFYSSL', '')) == 1:
+            options.verify_ssl = True
+        else:
+            raise ValueError
     except ValueError:
         if os.getenv('HVR_HIVEAGENT_VERIFYSSL', '') != '':
             options.verify_ssl = os.getenv('HVR_HIVEAGENT_VERIFYSSL')
@@ -537,12 +554,12 @@ def process_args(argv) -> Options:
     if options.trace < 0 or options.trace > 2:
         options.trace = 0
         LOGGER.info("Invalid HVR_HIVEAGENT_TRACE value, using 0 (no tracing)")
-    LOGGER.setLevel(LOG_LEVELS.get(options.trace, "DEBUG"))
+    LOGGER.setLevel(LOG_LEVELS.get(options.trace, "WARNING"))
 
     if not options.tables or options.tables == ['']:
         # To avoid unnecessary connections when there are no tables to process in the cycle
         LOGGER.debug("No tables to process this cycle")
-        sys.exit(0)
+        return None
     if options.hvr_connect_string:
         options.connections.hvr6 = HvrClient(connection_string=options.hvr_connect_string, verify_ssl=options.verify_ssl)
     else:
@@ -713,7 +730,7 @@ def insert_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
         extra_cols.append(f"`{options.integ_tstamp}`")
         extra_vals.append(f"`hvr_change_time`")
     
-    if has_default_partition(tgt_tbl):
+    if has_default_partition(tgt_tbl.removesuffix('__b')):
         extra_cols.append(f"`partition_date`")
         extra_vals.append(f"CAST(`hvr_change_time` AS DATE)")
 
@@ -897,7 +914,7 @@ def convert_datatypes(dtype, attrs):
         if scale and precision:
             return f"decimal({precision},{scale})"
         elif precision:
-            return f"decimal({precision})"
+            return f"decimal({precision}, 0)"
         else:
             return "double"
     else:
@@ -972,12 +989,6 @@ def archive_files(tbl):
     if not options.files:
         LOGGER.debug("No files provided in options.files; nothing to archive")
         return
-
-    # hdfs = hdfs_connect(
-    #     options.hdfs_host,
-    #     options.hdfs_port,
-    #     options.connections.hive.username
-    # )
 
     parsed_root = parse.urlparse(options.staging_hvr)
     staging_root = None
@@ -1356,6 +1367,8 @@ def main():
         #         archive_files(tbl)
     
 if __name__ == "__main__":
-    if sys.argv[1] in ['refr_write_end', 'integ_end']:
+    if sys.argv[1] in ['refr_write_end', 'integ_end']: 
         options = process_args(sys.argv)
+        if not options:
+            sys.exit(0)
         main()

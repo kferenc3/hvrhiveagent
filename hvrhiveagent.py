@@ -739,7 +739,7 @@ def insert_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
 
     if options.isdeleted and options.isdeleted in tgt_cols:
         extra_cols.append(f"`{options.isdeleted}`")
-        extra_vals.append("false")
+        extra_vals.append("0")
     
     if options.integ_tstamp and options.integ_tstamp in tgt_cols:
         # Source column is always hvr_change_time in the burst table;
@@ -851,7 +851,7 @@ def generate_column_dict(tbl_name: str, tbl_type: str, burst: bool = False) -> d
 
     if not burst and tbl_type == 'internal':
         if options.isdeleted:
-            column_dict[options.isdeleted] = "boolean"
+            column_dict[options.isdeleted] = "smallint"
         if options.integ_tstamp:
             column_dict[options.integ_tstamp] = "timestamp"
     else:
@@ -1141,7 +1141,7 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
     else:
         trunc_seq = None
         if options.isdeleted:
-            set_clauses = [f"`{options.isdeleted}` = true"]
+            set_clauses = [f"`{options.isdeleted}` = 1"]
             if options.integ_tstamp:
                 set_clauses.append(f"`{options.integ_tstamp}` = bur_.`hvr_change_time`")
             set_clause = ", ".join(set_clauses)
@@ -1191,7 +1191,7 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
 
     if options.isdeleted and options.isdeleted in tgt_cols:
         extra_cols.append(f"`{options.isdeleted}`")
-        extra_vals.append("false")
+        extra_vals.append("0")
     
     if options.integ_tstamp and options.integ_tstamp in tgt_cols:
         extra_cols.append(f"`{options.integ_tstamp}`")
@@ -1237,7 +1237,7 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
         # In case a record was inserted and also updated post-truncate, again no need to delete the before insert as 
         # only the after update will take effect due to the row_number logic in the insert statement.
         if options.isdeleted:
-            set_clauses = [f"`{options.isdeleted}` = true"]
+            set_clauses = [f"`{options.isdeleted}` = 1"]
             if options.integ_tstamp:
                 set_clauses.append(f"`{options.integ_tstamp}` = bur_.`hvr_change_time`")
             set_clause = ", ".join(set_clauses)

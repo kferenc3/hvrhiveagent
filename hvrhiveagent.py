@@ -116,9 +116,9 @@ load_dotenv()
 LOGGER = logging.getLogger("hvrhiveagent")
 formatter = logging.Formatter("%(name)s - %(levelname)s - %(lineno)d - %(message)s ")
 LOG_LEVELS = {
-        0: "WARNING", # Default. Warnings and Errors only
-        1: "INFO",
-        2: "DEBUG",
+        0: logging.WARNING, # Default. Warnings and Errors only
+        1: logging.INFO,
+        2: logging.DEBUG,
     }
 console_handler = logging.StreamHandler(sys.stdout)
 console_handler.setFormatter(formatter)
@@ -300,6 +300,7 @@ class HvrClient(BaseClient):
                 #If the bearer token expired check if there is a refresh token stored
                 if self.refresh_token and self.refresh_token_valid_until > time.time():
                     #If the refresh token is still valid use that for authentication
+                    LOGGER.debug(f"Using refresh token for HVR authentication")
                     rq = requests.post(
                     self.uri + "/auth/v1/refresh",
                     data=json.dumps(
@@ -313,6 +314,7 @@ class HvrClient(BaseClient):
                     )
                 #If the refresh token is also expired or doesn't exist, fall back to password auth
                 else:
+                    LOGGER.debug(f"Using password for HVR authentication")
                     rq = requests.post(
                         self.uri + "/auth/v1/password",
                         data=json.dumps(
@@ -426,8 +428,12 @@ class HiveClient(BaseClient):
                 LOGGER.error(f"Exception type: {type(e).__name__}, cause: {e.__cause__}")
                 raise
         else:
-            return hive_connect(host=self.host, port=self.port, username=self.username, database=self.database)
-    
+            try:
+                return hive_connect(host=self.host, port=self.port, username=self.username, database=self.database)
+            except Exception as e:
+                LOGGER.error(f"Hive connection failed with exception: {e}")
+                raise
+                
     def close_connection(self):
         self.cursor.close()
         self.connection.close()
@@ -530,9 +536,10 @@ def process_args(argv) -> Options:
         options.integ_tstamp = 'hvr_change_time'
     
     # Setting log level
+    options.trace = int(os.getenv('HVR_HIVEAGENT_TRACE', '0'))
     if options.trace < 0 or options.trace > 2:
         options.trace = 0
-        LOGGER.info("Invalid HVR_HIVEAGENT_TRACE value, using 0 (no tracing)")
+        LOGGER.warning("Invalid HVR_HIVEAGENT_TRACE value, using 0 (no tracing)")
     LOGGER.setLevel(LOG_LEVELS.get(options.trace, "WARNING"))
     LOGGER.info(f"hvrhiveagent v{VERSION} starting")
     
@@ -550,7 +557,6 @@ def process_args(argv) -> Options:
     options.columns    = os.getenv('HVR_COL_NAMES', '').split(':')
     options.hdfs_host  = os.getenv('HDFS_HOST', '')
     options.hdfs_port  = int(os.getenv('HDFS_PORT', '9000'))
-    options.trace      = int(os.getenv('HVR_HIVEAGENT_TRACE', '0'))
     options.staging_hvr = os.getenv('HVR_FILE_LOC', '')
     options.staging_db  = os.getenv('HVR_HIVEAGENT_STAGINGDB', '')
     options.distribution_keys = os.getenv('HVR_HIVEAGENT_DISTKEYS', '')
@@ -559,6 +565,7 @@ def process_args(argv) -> Options:
     options.hive_connect_string = os.getenv('HVR_HIVEAGENT_HIVECONNECT', '')
     try:
         if int(os.getenv('HVR_HIVEAGENT_VERIFYSSL', '')) == 0:
+            LOGGER.warning("HVR_HIVEAGENT_VERIFYSSL is 0, SSL verification is disabled")
             options.verify_ssl = False
         elif int(os.getenv('HVR_HIVEAGENT_VERIFYSSL', '')) == 1:
             options.verify_ssl = True
@@ -567,6 +574,7 @@ def process_args(argv) -> Options:
     except ValueError:
         if os.getenv('HVR_HIVEAGENT_VERIFYSSL', '') != '':
             options.verify_ssl = os.getenv('HVR_HIVEAGENT_VERIFYSSL')
+            LOGGER.debug(f"Cert path read from variable: {options.verify_ssl}")
         else:
             options.verify_ssl = CA_TRUSTSTORE_PATH
             # options.verify_ssl = False # DEBUG ONLY
@@ -577,10 +585,12 @@ def process_args(argv) -> Options:
         return None
     if options.hvr_connect_string:
         options.connections.hvr6 = HvrClient(connection_string=options.hvr_connect_string, verify_ssl=options.verify_ssl)
+        LOGGER.debug(f"HVR client successfully created")
     else:
         raise Exception("No HVR connection string was supplied.")
     if options.hive_connect_string:
         options.connections.hive = HiveClient(options.hive_connect_string)
+        LOGGER.debug(f"Successfully connected to Hive")
     else:
         raise Exception("No Hive connection string was supplied.")
     
@@ -588,6 +598,7 @@ def process_args(argv) -> Options:
         requests.packages.urllib3.disable_warnings()
     try:
         options.connections.hdfs = HdfsClient(options.hdfs_host, options.hdfs_port, options.connections.hive.username)
+        LOGGER.debug(f"Successfully connected to HDFS")
     except Exception as e:
         LOGGER.error(f"Failed to create HDFS client: {e}")
         raise
@@ -683,13 +694,13 @@ def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Tuple
                 crt_end += f")\nPARTITIONED BY ({part_key_str.rstrip(', ')})\nCLUSTERED BY ("
             else:
                 if options.default_partition:
-                    LOGGER.info(f"No manual partition key override for table {tbl}, partitioning by default 'partition_date' column.")
+                    LOGGER.debug(f"No manual partition key override for table {tbl}, partitioning by default 'partition_date' column.")
                     crt_end += f")\nPARTITIONED BY (`partition_date` DATE)\nCLUSTERED BY ("
                 else:
                     crt_end += f")\nCLUSTERED BY ("
         else:
             if options.default_partition:
-                LOGGER.info(f"No manual partition key override for table {tbl}, partitioning by default 'partition_date' column.")
+                LOGGER.debug(f"No manual partition key override for table {tbl}, partitioning by default 'partition_date' column.")
                 crt_end += f")\nPARTITIONED BY (`partition_date` DATE)\nCLUSTERED BY ("
             else:
                 crt_end += f")\nCLUSTERED BY ("
@@ -706,18 +717,18 @@ def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Tuple
                 crt_end = crt_end.rstrip(", ") + ")\n"
             else:
                 if primary_keys:
-                    LOGGER.warning(f"No distribution keys found for table {tbl}, clustering by primary keys")
+                    LOGGER.debug(f"No distribution keys found for table {tbl}, clustering by primary keys")
                     crt_end += ", ".join(f"`{k}`" for k in primary_keys) + ")\n"
                 else:
-                    LOGGER.warning(f"No distribution keys or primary keys found for table {tbl}, clustering by first column")
+                    LOGGER.debug(f"No distribution keys or primary keys found for table {tbl}, clustering by first column")
                     first_key = list(col_dict.keys())[0]
                     crt_end += f"`{first_key}`)\n"
         else:
             if primary_keys:
-                LOGGER.warning(f"No distribution keys found for table {tbl}, clustering by primary keys")
+                LOGGER.debug(f"No distribution keys found for table {tbl}, clustering by primary keys")
                 crt_end += ", ".join(f"`{k}`" for k in primary_keys) + ")\n"
             else:
-                LOGGER.warning(f"No distribution keys or primary keys found for table {tbl}, clustering by first column")
+                LOGGER.debug(f"No distribution keys or primary keys found for table {tbl}, clustering by first column")
                 first_key = list(col_dict.keys())[0]
                 crt_end += f"`{first_key}`)\n"
         buckets = _ideal_bucket_count(tbl) if not burst else 1
@@ -784,7 +795,7 @@ def get_csv_format():
         tbl_props = f"'skip.header.line.count' = '1'" # Default to 1 header line, as that is the most common case. This can be overridden by table properties if needed
         serde_props = f"'field.delim'='{default_separator}',\n 'line.delim'='{default_lineterminator}',\n 'escape.delim'='{default_escapechar}',\n 'serialization.null.format'='{default_nullstr}',\n 'hive.lazysimple.extended_boolean_literal'='true'"
         return serde_props, tbl_props
-    
+    LOGGER.debug(f"File format successfully retreived from API")
     for action in resp:
         if 'HeaderLine' in action['params'].keys():
             tbl_props = f"'skip.header.line.count' = '{action['params']['HeaderLine']}'"
@@ -825,7 +836,8 @@ def generate_column_dict(tbl_name: str, tbl_type: str, burst: bool = False) -> d
             hub=options.hub, channel=options.channel, table=tbl_name), 
             {}, {}, None, True
     )
-
+    if resp:
+        LOGGER.debug(f"Column definitions successfully fetched from HUB repository")
     # Build a name→keys map from the env variable (order-independent).
     # If a table is not listed in the env variable, fall back to keys from the API.
     dist_key_map = {}
@@ -937,6 +949,7 @@ def convert_datatypes(dtype, attrs):
         else:
             return "double"
     else:
+        LOGGER.warning(f"Unknown data type '{dtype}', defaulting to varchar(255)")
         return "varchar(255)"
 
 def archive_stale_files():
@@ -994,8 +1007,10 @@ def archive_stale_files():
         dest_parent = posixpath.dirname(dest_path)
         if dest_parent:
             options.connections.hdfs.connection.create_dir(dest_parent, recursive=True)
-        LOGGER.info("Archiving stale file %s to %s", src_path, dest_path)
+        LOGGER.info(f"Archiving stale file {src_path} to {dest_path}")
         options.connections.hdfs.connection.move(src_path, dest_path)
+    if stale:
+        LOGGER.info(f"Archived {len(stale)} stale file(s)")
 
 def archive_files(tbl):
     """
@@ -1036,7 +1051,7 @@ def archive_files(tbl):
             
             info = options.connections.hdfs.connection.get_file_info(src_path)
             if info.type != fs.FileType.File:
-                LOGGER.warning("Skipping %s; expected a file but found %s", src_path, info.type)
+                LOGGER.warning(f"Skipping {src_path}; expected a file but found {info.type}")
                 continue
 
             if src_path.startswith(staging_root + "/"):
@@ -1049,8 +1064,9 @@ def archive_files(tbl):
             if dest_parent:
                 options.connections.hdfs.connection.create_dir(dest_parent, recursive=True)
 
-            LOGGER.debug("Archiving %s to %s", src_path, dest_path)
+            LOGGER.debug(f"Archiving {src_path} to {dest_path}")
             options.connections.hdfs.connection.move(src_path, dest_path)
+    LOGGER.info(f"Archiving files for {tbl} completed")
 
 def table_exists(database, table_name):
     options.connections.hive.cursor.execute(f"SHOW TABLES in `{database}` LIKE '{table_name}'")
@@ -1169,7 +1185,7 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
                         WHEN MATCHED THEN DELETE"
         LOGGER.debug(f"Executing: \n {delete_merge}")
         options.connections.hive.cursor.execute(delete_merge)
-        LOGGER.info(f"Integrated {dels} delete(s) for the table `{tgt_tbl}` ({dels} delete(s))")
+        LOGGER.info(f"Integrated {dels} delete(s) for the table `{tgt_tbl}`")
     
     seq_filter = f"AND `hvr_change_sequence` > '{trunc_seq}'" if trunc_seq else ""
     
@@ -1276,10 +1292,10 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
 def drop_and_recreate(tbls: List[str], create_stmts: List[str]):
     for t in tbls:
         ext_int = 'external' if t.endswith('__x') or t.endswith('__bx') else 'internal' 
-        LOGGER.info(f"Dropping {ext_int} table {t} if exists")
+        LOGGER.debug(f"Dropping {ext_int} table {t} if exists")
         options.connections.hive.cursor.execute(f'''DROP TABLE IF EXISTS `{options.connections.hive.database}`.`{t}`''')
-        LOGGER.debug(f"Dropped table {t}")
-        LOGGER.info(f"Creating {ext_int} table for {t}")
+        LOGGER.info(f"Dropped table {t}")
+        LOGGER.debug(f"Creating {ext_int} table for {t}")
         LOGGER.debug(f"Create statement:\n{create_stmts[tbls.index(t)]}")
         options.connections.hive.cursor.execute(create_stmts[tbls.index(t)])
         LOGGER.info(f"Created {ext_int} table {t}")
@@ -1294,21 +1310,22 @@ def compare_definition(tbls: List[str], create_stmts: List[str], col_dicts: List
                     if dtype == col_dicts[tbls.index(t)][col].split(' ')[0]: # Compare only the base data type, ignore additional attributes like NOT NULL for this check
                         continue
                     else:
-                        LOGGER.info(f"Table {t} has to be dropped an recreated due to data type mismatch")
+                        LOGGER.warning(f"Table {t} has to be dropped and recreated due to data type mismatch")
                         drop_and_recreate([t], [create_stmts[tbls.index(t)]])
                         recreated = True
                         break
                 else:
-                    LOGGER.info(f"Table {t} has to be dropped an recreated due to column mismatch")
+                    LOGGER.warning(f"Table {t} has to be dropped and recreated due to column mismatch")
                     drop_and_recreate([t], [create_stmts[tbls.index(t)]])
                     recreated = True
                     break
             if not recreated:
                 for col in col_dicts[tbls.index(t)]:
                     if col not in db_cols:
-                        LOGGER.info(f"Table {t} missing column {col}, recreating")
+                        LOGGER.warning(f"Table {t} missing column {col}, recreating")
                         drop_and_recreate([t], [create_stmts[tbls.index(t)]])
                         break
+            LOGGER.debug(f"Table {t} definition matches, no recreation needed")
         else:
             LOGGER.info(f"Table {t} does not exist")
             LOGGER.debug(f"Create statement:\n{create_stmts[tbls.index(t)]}")
@@ -1334,8 +1351,6 @@ def process_table(tbl, refr: bool = False, recreate: bool = False):
         column_dict_int, int_tbl_nm, create_stmt_int = create_table(tbl, burst=True, internal=True)
         compare_definition([ext_tbl_nm, int_tbl_nm], [create_stmt_ext, create_stmt_int], [column_dict_ext, column_dict_int])
 
-    LOGGER.debug(f"Inserting data into '{int_tbl_nm}' from '{ext_tbl_nm}'")
-
     # Truncate burst/internal table before loading:
     # - On refresh (no recreate): internal table already exists and may have leftover data
     # - On integrate: burst table must be clean before loading from external
@@ -1346,17 +1361,19 @@ def process_table(tbl, refr: bool = False, recreate: bool = False):
         options.connections.hive.cursor.execute(f"TRUNCATE TABLE `{int_tbl_nm}`")
         LOGGER.debug(f"Truncated table {int_tbl_nm} before insert")
     
+    LOGGER.debug(f"Inserting data into '{int_tbl_nm}' from '{ext_tbl_nm}'")
     options.connections.hive.cursor.execute(insert_data(ext_tbl_nm, int_tbl_nm, column_dict_ext, column_dict_int))
     LOGGER.info(f"Data inserted into '{int_tbl_nm}'")
     
     if not refr:
         LOGGER.info(f"Merging data from {int_tbl_nm} into {tbl}")
         if not table_exists(options.connections.hive.database, tbl):
+            LOGGER.error(f"Target base table {tbl} doesn't exist.")
             raise ValueError(f"Target base table {tbl} doesn't exist.")
         base_cols = describe_table(options.connections.hive.database, tbl)
         merge_data(int_tbl_nm, tbl, column_dict_int, base_cols)
     
-    LOGGER.info(f"Archiving files on HDFS")
+    LOGGER.info(f"Archiving files on HDFS for table {tbl}")
     archive_files(tbl)
 
 def main():
@@ -1381,21 +1398,20 @@ def main():
             archive_stale_files()
 
             if options.mode == 'refr_write_end':
-                LOGGER.info("Refresh cycle to HDFS completed")
+                LOGGER.info("HVR refresh to HDFS completed, starting agent processing")
                 for tbl in tbls:
                     LOGGER.info(f"Processing table: {tbl}")
                     process_table(tbl, refr=True, recreate=options.recreate_tables_on_refresh)
 
             if options.mode == 'integ_end':
-                LOGGER.info("Integrate cycle to HDFS completed")
+                LOGGER.info("HVR integrate to HDFS completed, starting agent processing")
                 for tbl in tbls:
                     LOGGER.info(f"Processing table: {tbl}")
                     process_table(tbl, refr=False)
     finally:
         options.connections.hive.close_connection()
-        # if options.tables:
-        #     for tbl in options.tables:
-        #         archive_files(tbl)
+        LOGGER.debug("Hive connection closed")
+    LOGGER.info(f"Agent run successfully completed")
     
 if __name__ == "__main__":
     if sys.argv[1] in ['refr_write_end', 'integ_end']: 

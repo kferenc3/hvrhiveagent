@@ -103,6 +103,7 @@ from urllib import parse
 from dotenv import load_dotenv
 from typing import Dict, List, Tuple, Union
 from kazoo.client import KazooClient
+from dataclasses import dataclass, field
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 
@@ -225,6 +226,15 @@ class Options:
     #tblname_in_file_pattern = -1
     #truncate_target_on_refresh = True
     #unmanaged_burst = False
+
+@dataclass
+class Tablespec:
+    tbl: str
+    tbl_name: str
+    internal: bool
+    burst: bool
+    col_dict: Dict[str, str] = field(default_factory=dict)
+    create_stmt: str = ''
 
 class BaseClient:
     def __init__(self, connection_string: Tuple[str, None] = None):
@@ -541,7 +551,6 @@ def process_args(argv) -> Options:
         options.trace = 0
         LOGGER.warning("Invalid HVR_HIVEAGENT_TRACE value, using 0 (no tracing)")
     LOGGER.setLevel(LOG_LEVELS.get(options.trace, "WARNING"))
-    LOGGER.info(f"hvrhiveagent v{VERSION} starting")
     
     # Read (HVR) environment variables and set runtime options
     options.hvr_home   = os.getenv('HVR_HOME', '')
@@ -583,6 +592,9 @@ def process_args(argv) -> Options:
         # To avoid unnecessary connections when there are no tables to process in the cycle
         LOGGER.debug("No tables to process this cycle")
         return None
+    
+    LOGGER.info(f"hvrhiveagent v{VERSION} starting")
+    
     if options.hvr_connect_string:
         options.connections.hvr6 = HvrClient(connection_string=options.hvr_connect_string, verify_ssl=options.verify_ssl)
         LOGGER.debug(f"HVR client successfully created")
@@ -649,9 +661,7 @@ def has_default_partition(tbl: str) -> bool:
                 return False  # table has a manual override
     return bool(options.default_partition)
 
-def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Tuple[Dict[str, str], str, str]:
-    # TODO: __x and __bx are essentially the same. Currently the burst logic is not separated on the external layer
-    
+def generate_table_name(tbl: str, burst: bool = False, internal: bool = False) -> str:
     if not internal and not burst:
         suffix = "__x"
     elif internal and not burst:
@@ -662,26 +672,37 @@ def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Tuple
         suffix = "__b"
     if options.table_base_names[options.tables.index(tbl)] != tbl:
         LOGGER.debug(f"Base name for table {tbl} is {options.table_base_names[options.tables.index(tbl)]}")
-        tbl_name = f"{options.table_base_names[options.tables.index(tbl)]}{suffix}"
+        return f"{options.table_base_names[options.tables.index(tbl)]}{suffix}"
     else:
-        tbl_name = f"{tbl}{suffix}"
+        return f"{tbl}{suffix}"
+
+def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Tablespec:
+    # TODO: __x and __bx are essentially the same. Currently the burst logic is not separated on the external layer
+    
+    tbl_spec = Tablespec(
+        tbl = tbl,
+        burst = burst,
+        internal = internal,
+        tbl_name = generate_table_name(tbl=tbl, burst=burst, internal=internal)
+    )
+
+    tbl_spec.col_dict, primary_keys = generate_column_dict(tbl_name=tbl_spec.tbl, internal=tbl_spec.internal, burst=tbl_spec.burst)
     
     crt_start = "EXTERNAL " if not internal else ""
-    crt_stmt = f"CREATE {crt_start}TABLE `{tbl_name}` (\n"
+    crt_stmt = f"CREATE {crt_start}TABLE `{tbl_spec.tbl_name}` (\n"
     crt_end = ""
-    primary_keys = []
     if not internal:
-        col_dict, _ = generate_column_dict(tbl, 'external', burst)
+        col_dict = tbl_spec.col_dict.copy()
         crt_end = ")\nROW FORMAT SERDE \n 'org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe'\nWITH SERDEPROPERTIES ("
         serde_props, tbl_props = get_csv_format()
-        crt_end += f"\n  {serde_props})\nSTORED AS TEXTFILE LOCATION '{options.staging_db}/{tbl}/'\nTBLPROPERTIES (\n    {tbl_props})"
+        crt_end += f"\n  {serde_props})\nSTORED AS TEXTFILE LOCATION '{options.staging_db}/{tbl_spec.tbl}/'\nTBLPROPERTIES (\n    {tbl_props})"
     else:
-        col_dict, primary_keys = generate_column_dict(tbl, 'internal', burst)
+        col_dict = tbl_spec.col_dict.copy()
         if options.partition_keys != '':
             part_keys = options.partition_keys.split(';')
             part_key_str = ""
             for pk in part_keys:
-                if pk.startswith(f"{tbl}:"):
+                if pk.startswith(f"{tbl_spec.tbl}:"):
                     pk_list = pk.split(':')[1].split(',')
                     for k in pk_list:
                         try:
@@ -689,18 +710,18 @@ def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Tuple
                             if k in primary_keys:
                                 primary_keys.remove(k)
                         except KeyError:
-                            LOGGER.warning(f"Partition key {k} for table {tbl} not found in column definitions, skipping this partition key")
+                            LOGGER.warning(f"Partition key {k} for table {tbl_spec.tbl} not found in column definitions, skipping this partition key")
             if part_key_str != "":
                 crt_end += f")\nPARTITIONED BY ({part_key_str.rstrip(', ')})\nCLUSTERED BY ("
             else:
                 if options.default_partition:
-                    LOGGER.debug(f"No manual partition key override for table {tbl}, partitioning by default 'partition_date' column.")
+                    LOGGER.debug(f"No manual partition key override for table {tbl_spec.tbl}, partitioning by default 'partition_date' column.")
                     crt_end += f")\nPARTITIONED BY (`partition_date` DATE)\nCLUSTERED BY ("
                 else:
                     crt_end += f")\nCLUSTERED BY ("
         else:
             if options.default_partition:
-                LOGGER.debug(f"No manual partition key override for table {tbl}, partitioning by default 'partition_date' column.")
+                LOGGER.debug(f"No manual partition key override for table {tbl_spec.tbl}, partitioning by default 'partition_date' column.")
                 crt_end += f")\nPARTITIONED BY (`partition_date` DATE)\nCLUSTERED BY ("
             else:
                 crt_end += f")\nCLUSTERED BY ("
@@ -709,7 +730,7 @@ def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Tuple
             dist_key_list = options.distribution_keys.split(';')
             for tbl_keys in dist_key_list:
                 d_tbl, keys = tbl_keys.split(':')
-                if d_tbl == tbl:
+                if d_tbl == tbl_spec.tbl:
                     dist_keys = keys.split(',')
             if dist_keys != []:
                 for key in dist_keys:
@@ -717,42 +738,43 @@ def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Tuple
                 crt_end = crt_end.rstrip(", ") + ")\n"
             else:
                 if primary_keys:
-                    LOGGER.debug(f"No distribution keys found for table {tbl}, clustering by primary keys")
+                    LOGGER.debug(f"No distribution keys found for table {tbl_spec.tbl}, clustering by primary keys")
                     crt_end += ", ".join(f"`{k}`" for k in primary_keys) + ")\n"
                 else:
-                    LOGGER.debug(f"No distribution keys or primary keys found for table {tbl}, clustering by first column")
+                    LOGGER.debug(f"No distribution keys or primary keys found for table {tbl_spec.tbl}, clustering by first column")
                     first_key = list(col_dict.keys())[0]
                     crt_end += f"`{first_key}`)\n"
         else:
             if primary_keys:
-                LOGGER.debug(f"No distribution keys found for table {tbl}, clustering by primary keys")
+                LOGGER.debug(f"No distribution keys found for table {tbl_spec.tbl}, clustering by primary keys")
                 crt_end += ", ".join(f"`{k}`" for k in primary_keys) + ")\n"
             else:
-                LOGGER.debug(f"No distribution keys or primary keys found for table {tbl}, clustering by first column")
+                LOGGER.debug(f"No distribution keys or primary keys found for table {tbl_spec.tbl}, clustering by first column")
                 first_key = list(col_dict.keys())[0]
                 crt_end += f"`{first_key}`)\n"
-        buckets = _ideal_bucket_count(tbl) if not burst else 1
+        buckets = _ideal_bucket_count(tbl_spec.tbl) if not burst else 1
         crt_end += f"INTO {buckets} BUCKETS STORED AS ORC TBLPROPERTIES ('transactional'='true')"
     for key, val in col_dict.items():
         crt_stmt += f"`{key}` {val}, \n"
     if primary_keys:
-        crt_stmt += f"CONSTRAINT pk_{tbl_name} PRIMARY KEY ({', '.join(f'`{k}`' for k in primary_keys)}) DISABLE NOVALIDATE\n"
+        crt_stmt += f"CONSTRAINT pk_{tbl_spec.tbl_name} PRIMARY KEY ({', '.join(f'`{k}`' for k in primary_keys)}) DISABLE NOVALIDATE\n"
     crt_stmt = crt_stmt.rstrip(", \n") + crt_end
+    tbl_spec.create_stmt = crt_stmt
+    # return col_dict, tbl_name, crt_stmt
+    return tbl_spec
 
-    return col_dict, tbl_name, crt_stmt
-
-def insert_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
+def insert_data(src_tbl: Tablespec, tgt_tbl: Tablespec):
     #TODO error handling, making sure there are matching columns
-    cols_for_insert = ", ".join([f"`{col}`" for col in src_cols.keys() if col in tgt_cols.keys()])
+    cols_for_insert = ", ".join([f"`{col}`" for col in src_tbl.col_dict.keys() if col in tgt_tbl.col_dict.keys()])
     
     extra_cols = []
     extra_vals = []
 
-    if options.isdeleted and options.isdeleted in tgt_cols:
+    if options.isdeleted and options.isdeleted in tgt_tbl.col_dict:
         extra_cols.append(f"`{options.isdeleted}`")
         extra_vals.append("0")
     
-    if options.integ_tstamp and options.integ_tstamp in tgt_cols:
+    if options.integ_tstamp and options.integ_tstamp in tgt_tbl.col_dict:
         # Source column is always hvr_change_time in the burst table;
         # options.integ_tstamp is the configurable name on the target side
         extra_cols.append(f"`{options.integ_tstamp}`")
@@ -760,7 +782,7 @@ def insert_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
     
     # Insert is performed either on the main target or the internal burst.
     # The strip is necessary as the column info in the repository is stored on the main table
-    if has_default_partition(tgt_tbl.removesuffix('__b')):
+    if has_default_partition(tgt_tbl.tbl):
         extra_cols.append(f"`partition_date`")
         extra_vals.append(f"CAST(`hvr_change_time` AS DATE)")
 
@@ -771,7 +793,7 @@ def insert_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
         insert_col_list = f"({cols_for_insert})"
         insert_select_list = cols_for_insert
 
-    insert_stmt = f"INSERT INTO `{tgt_tbl}` {insert_col_list} SELECT {insert_select_list} FROM `{src_tbl}`"
+    insert_stmt = f"INSERT INTO `{tgt_tbl.tbl_name}` {insert_col_list} SELECT {insert_select_list} FROM `{src_tbl.tbl_name}`"
     LOGGER.debug(f"{insert_stmt}")
     return insert_stmt
 
@@ -828,7 +850,7 @@ def get_csv_format():
 
     return serde_props, tbl_props
 
-def generate_column_dict(tbl_name: str, tbl_type: str, burst: bool = False) -> dict:
+def generate_column_dict(tbl_name: str, internal: bool = False, burst: bool = False) -> dict:
     column_dict = {}
     LOGGER.debug(f"Calling endpoint: /api/latest/hubs/{options.hub}/definition/channels/{options.channel}/tables/{tbl_name}/cols")
     resp = options.connections.hvr6.get(
@@ -853,7 +875,7 @@ def generate_column_dict(tbl_name: str, tbl_type: str, burst: bool = False) -> d
     primary_keys = []
     for col in resp:
         column_dict[col] = convert_datatypes(resp[col]['data_type'], resp[col]['attributes'])
-        if tbl_type != 'external':
+        if internal:
             if not resp[col]['attributes']['nullable'] and 'key' not in resp[col]:
                 column_dict[col] += " NOT NULL"
             if not dist_key_from_variable and 'distrib_key' in resp[col]:
@@ -861,7 +883,7 @@ def generate_column_dict(tbl_name: str, tbl_type: str, burst: bool = False) -> d
             if 'key' in resp[col]:
                 primary_keys.append(col)
 
-    if not burst and tbl_type == 'internal':
+    if not burst and internal:
         if options.isdeleted:
             column_dict[options.isdeleted] = "smallint"
         if options.integ_tstamp:
@@ -870,7 +892,7 @@ def generate_column_dict(tbl_name: str, tbl_type: str, burst: bool = False) -> d
         #TODO metadata column custom naming, additional columns parsed from perository col properties
         column_dict['hvr_change_op'] = "int"
         column_dict['hvr_change_sequence'] = "varchar(45)"
-        column_dict['hvr_change_time'] = "timestamp" if tbl_type == 'internal' else "varchar(50)"
+        column_dict['hvr_change_time'] = "timestamp" if internal else "varchar(50)"
 
     if not dist_key_from_variable and dist_keys:
         options.distribution_keys += f";{tbl_name}:{','.join(dist_keys)}"
@@ -1080,7 +1102,7 @@ def describe_table(database, table_name):
             cols[name] = data_type
     return cols
 
-def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
+def merge_data(src_tbl: Tablespec, tgt_tbl: Tablespec):
     '''
     DELETE 
     {  0, 'd', "del",         "delete" },
@@ -1110,23 +1132,23 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
     '''
     # Determine keys, ON clause and columns for insert
     try:
-        keys = options.table_keys[tgt_tbl]
+        keys = options.table_keys[tgt_tbl.tbl_name]
     except KeyError:
-        LOGGER.error(f"Table {tgt_tbl} not in HVR_TBL_KEYS")
-        raise KeyError(f"Table {tgt_tbl} not in HVR_TBL_KEYS")
-    cols_for_insert = ", ".join(f"`{c}`" for c in [col for col in src_cols.keys() if col in tgt_cols.keys()])
-    on_clause = " AND ".join(f"bas_.`{k}` = bur_.`{k}`" for k in keys if k in tgt_cols.keys() and k in src_cols.keys())
+        LOGGER.error(f"Table {tgt_tbl.tbl_name} not in HVR_TBL_KEYS")
+        raise KeyError(f"Table {tgt_tbl.tbl_name} not in HVR_TBL_KEYS")
+    cols_for_insert = ", ".join(f"`{c}`" for c in [col for col in src_tbl.col_dict.keys() if col in tgt_tbl.col_dict.keys()])
+    on_clause = " AND ".join(f"bas_.`{k}` = bur_.`{k}`" for k in keys if k in tgt_tbl.col_dict.keys() and k in src_tbl.col_dict.keys())
     if not on_clause:
         raise ValueError(
-            f"Cannot build MERGE ON clause for `{tgt_tbl}`: "
+            f"Cannot build MERGE ON clause for `{tgt_tbl.tbl_name}`: "
             f"no valid key columns found in both src and tgt"
         )
     key_partition = ", ".join(f"`{k}`" for k in keys if k != 'hvr_change_sequence')
-    missing_keys = [k for k in keys if (k not in tgt_cols or k not in src_cols) and not k.startswith('hvr_')]
+    missing_keys = [k for k in keys if (k not in tgt_tbl.col_dict or k not in src_tbl.col_dict) and not k.startswith('hvr_')]
     if missing_keys:
         LOGGER.warning(f"Missing key columns for merge condition: {missing_keys}. This may lead to incorrect merges if there are multiple records with the same key values.")
-    if len(keys) == len([c for c in tgt_cols if not c.startswith('hvr_')]):
-        LOGGER.warning(f"All columns are defined as keys for table `{tgt_tbl}`. This may lead to duplicate rows in the target.")
+    if len(keys) == len([c for c in tgt_tbl.col_dict if not c.startswith('hvr_')]):
+        LOGGER.warning(f"All columns are defined as keys for table `{tgt_tbl.tbl_name}`. This may lead to duplicate rows in the target.")
     
     # Stats for logging and to determine if a truncate occurred, which requires special handling
     options.connections.hive.cursor.execute(f"""
@@ -1136,22 +1158,22 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
             COUNT(CASE WHEN `hvr_change_op` IN (1,21,11,31,41,51)    THEN 1 END),
             COUNT(CASE WHEN `hvr_change_op` IN (2,22,12,32,42,52)    THEN 1 END),
             COUNT(CASE WHEN `hvr_change_op` = 5                      THEN 1 END)
-        FROM {options.connections.hive.database}.`{src_tbl}`
+        FROM {options.connections.hive.database}.`{src_tbl.tbl_name}`
         """)
     dels, bef_upd, ins, aft_upd, truncates = options.connections.hive.cursor.fetchone()
 
     #################################################################################################
-    # Temporary                                                                                      #
+    # Temporary                                                                                     #
     # Disable map-join optimization to prevent OOM during MERGE on large burst tables.              #
     # Remove once the cluster is tuned with sufficient memory for broadcast joins.                  #
     options.connections.hive.cursor.execute("SET hive.auto.convert.join=false")                     #
-    options.connections.hive.cursor.execute("SET hive.auto.convert.join.noconditionaltask=false")   #  
+    options.connections.hive.cursor.execute("SET hive.auto.convert.join.noconditionaltask=false")   #
     #################################################################################################
 
     # If there is a truncate determine its sequence, otherwise prepare a delete
     if truncates > 0:
         options.connections.hive.cursor.execute(
-            f"SELECT MAX(`hvr_change_sequence`) FROM {options.connections.hive.database}.`{src_tbl}` WHERE `hvr_change_op` = 5"
+            f"SELECT MAX(`hvr_change_sequence`) FROM {options.connections.hive.database}.`{src_tbl.tbl_name}` WHERE `hvr_change_op` = 5"
         )
         trunc_seq = options.connections.hive.cursor.fetchone()[0]
     else:
@@ -1161,31 +1183,32 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
             if options.integ_tstamp:
                 set_clauses.append(f"`{options.integ_tstamp}` = bur_.`hvr_change_time`")
             set_clause = ", ".join(set_clauses)
-            delete_merge = f"MERGE INTO `{tgt_tbl}` AS bas_ \
+            delete_merge = f"MERGE INTO `{tgt_tbl.tbl_name}` AS bas_ \
                     USING ( \
                     SELECT * FROM ( \
                         SELECT *, \
                         ROW_NUMBER() OVER (PARTITION BY {key_partition} ORDER BY `hvr_change_sequence` DESC) AS rn \
-                        FROM `{src_tbl}` \
+                        FROM `{src_tbl.tbl_name}` \
                         WHERE `hvr_change_op` IN (0,3,4,10,13,20,30) \
                     ) t WHERE rn = 1 \
                 ) AS bur_ ON ({on_clause}) \
                 WHEN MATCHED AND bur_.`hvr_change_op` IN (0,10,20,30) THEN UPDATE SET {set_clause} \
                 WHEN MATCHED AND bur_.`hvr_change_op` IN (3,4,13) THEN DELETE"
         else:
-            delete_merge = f"MERGE INTO `{tgt_tbl}` AS bas_ \
+            delete_merge = f"MERGE INTO `{tgt_tbl.tbl_name}` AS bas_ \
                             USING ( \
                             SELECT * FROM ( \
                                 SELECT *, \
                                 ROW_NUMBER() OVER (PARTITION BY {key_partition} ORDER BY `hvr_change_sequence` DESC) AS rn \
-                                FROM `{src_tbl}` \
+                                FROM `{src_tbl.tbl_name}` \
                                 WHERE `hvr_change_op` IN (0,3,4,10,13,20,30) \
                             ) t WHERE rn = 1 \
                         ) AS bur_ ON ({on_clause}) \
                         WHEN MATCHED THEN DELETE"
         LOGGER.debug(f"Executing: \n {delete_merge}")
         options.connections.hive.cursor.execute(delete_merge)
-        LOGGER.info(f"Integrated {dels} delete(s) for the table `{tgt_tbl}`")
+        #TODO fix logging
+        LOGGER.info(f"Integrated {dels} delete(s) for the table `{tgt_tbl.tbl_name}`")
     
     seq_filter = f"AND `hvr_change_sequence` > '{trunc_seq}'" if trunc_seq else ""
     
@@ -1196,7 +1219,7 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
             COUNT(CASE WHEN `hvr_change_op` IN (3,4,13)              THEN 1 END),
             COUNT(CASE WHEN `hvr_change_op` IN (1,21,11,31,41,51)    THEN 1 END),
             COUNT(CASE WHEN `hvr_change_op` IN (2,22,12,32,42,52)    THEN 1 END)
-        FROM {options.connections.hive.database}.`{src_tbl}`
+        FROM {options.connections.hive.database}.`{src_tbl.tbl_name}`
         WHERE 1=1
         {seq_filter}
         """)
@@ -1205,16 +1228,16 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
     extra_cols = []
     extra_vals = []
 
-    if options.isdeleted and options.isdeleted in tgt_cols:
+    if options.isdeleted and options.isdeleted in tgt_tbl.col_dict:
         extra_cols.append(f"`{options.isdeleted}`")
         extra_vals.append("0")
     
-    if options.integ_tstamp and options.integ_tstamp in tgt_cols:
+    if options.integ_tstamp and options.integ_tstamp in tgt_tbl.col_dict:
         extra_cols.append(f"`{options.integ_tstamp}`")
         extra_vals.append(f"`hvr_change_time`")
     
     # No suffix removal is needed here compared to the insert as merge is always done on the main target
-    if has_default_partition(tgt_tbl):
+    if has_default_partition(tgt_tbl.tbl_name):
         extra_cols.append(f"`partition_date`")
         extra_vals.append(f"CAST(`hvr_change_time` AS DATE)")
 
@@ -1226,11 +1249,11 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
         insert_select_list = cols_for_insert
     
     # Prepare insert statement optional filter on truncate sequence to only insert post truncate changes
-    insert_stmt = f"INSERT INTO `{tgt_tbl}` {insert_col_list}\
+    insert_stmt = f"INSERT INTO `{tgt_tbl.tbl_name}` {insert_col_list}\
                     SELECT {insert_select_list} FROM ( \
                         SELECT *, \
                             ROW_NUMBER() OVER (PARTITION BY {key_partition} ORDER BY `hvr_change_sequence` DESC) AS rn \
-                            FROM `{src_tbl}` \
+                            FROM `{src_tbl.tbl_name}` \
                             WHERE 1=1 \
                             {seq_filter} \
                         ) latest \
@@ -1239,14 +1262,14 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
 
     # Execute truncate if needed
     if truncates > 0:
-        options.connections.hive.cursor.execute(f"TRUNCATE TABLE `{tgt_tbl}`")
-        LOGGER.info(f"Integrated {truncates} truncate for the table `{tgt_tbl}`.")
+        options.connections.hive.cursor.execute(f"TRUNCATE TABLE `{tgt_tbl.tbl_name}`")
+        LOGGER.info(f"Integrated {truncates} truncate for the table `{tgt_tbl.tbl_name}`.")
     
     # Execute insert
 
     LOGGER.debug(f"Executing: \n {insert_stmt}")
     options.connections.hive.cursor.execute(insert_stmt)
-    LOGGER.info(f"Integrated {ins+aft_upd} insert(s) for the table `{tgt_tbl}` ({ins} insert(s) and {aft_upd} after update(s))")
+    LOGGER.info(f"Integrated {ins+aft_upd} insert(s) for the table `{tgt_tbl.tbl_name}` ({ins} insert(s) and {aft_upd} after update(s))")
     
     if truncates > 0:
         # Post truncate we only need to delete real deletes as before-updates are handled by the truncate
@@ -1257,12 +1280,12 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
             if options.integ_tstamp:
                 set_clauses.append(f"`{options.integ_tstamp}` = bur_.`hvr_change_time`")
             set_clause = ", ".join(set_clauses)
-            post_truncate_delete_merge = f"MERGE INTO `{tgt_tbl}` AS bas_ \
+            post_truncate_delete_merge = f"MERGE INTO `{tgt_tbl.tbl_name}` AS bas_ \
                         USING ( \
                         SELECT * FROM ( \
                             SELECT *, \
                                 ROW_NUMBER() OVER (PARTITION BY {key_partition} ORDER BY `hvr_change_sequence` DESC) AS rn\
-                            FROM `{src_tbl}` \
+                            FROM `{src_tbl.tbl_name}` \
                             WHERE `hvr_change_sequence` > '{trunc_seq}' \
                         ) t \
                         WHERE rn = 1 \
@@ -1270,12 +1293,12 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
                         ) AS bur_ ON ({on_clause}) \
                         WHEN MATCHED THEN UPDATE SET {set_clause}"
         else:
-            post_truncate_delete_merge = f"MERGE INTO `{tgt_tbl}` AS bas_ \
+            post_truncate_delete_merge = f"MERGE INTO `{tgt_tbl.tbl_name}` AS bas_ \
                         USING ( \
                         SELECT * FROM ( \
                             SELECT *, \
                                 ROW_NUMBER() OVER (PARTITION BY {key_partition} ORDER BY `hvr_change_sequence` DESC) AS rn\
-                            FROM `{src_tbl}` \
+                            FROM `{src_tbl.tbl_name}` \
                             WHERE `hvr_change_sequence` > '{trunc_seq}' \
                         ) t \
                         WHERE rn = 1 \
@@ -1284,94 +1307,123 @@ def merge_data(src_tbl: str, tgt_tbl: str, src_cols: dict, tgt_cols: dict):
                         WHEN MATCHED THEN DELETE"
         LOGGER.debug(f"Executing: \n {post_truncate_delete_merge}")
         options.connections.hive.cursor.execute(post_truncate_delete_merge)
-        LOGGER.info(f"Integrated {dels+bef_upd} delete(s) for the table `{tgt_tbl}` ({dels} delete(s) and {bef_upd} before update(s))")
+        LOGGER.info(f"Integrated {dels+bef_upd} delete(s) for the table `{tgt_tbl.tbl_name}` ({dels} delete(s) and {bef_upd} before update(s))")
 
-    options.connections.hive.cursor.execute(f"TRUNCATE TABLE `{src_tbl}`")
-    LOGGER.debug(f"Truncated burst table `{src_tbl}`")
+    options.connections.hive.cursor.execute(f"TRUNCATE TABLE `{src_tbl.tbl_name}`")
+    LOGGER.debug(f"Truncated burst table `{src_tbl.tbl_name}`")
 
-def drop_and_recreate(tbls: List[str], create_stmts: List[str]):
-    for t in tbls:
-        ext_int = 'external' if t.endswith('__x') or t.endswith('__bx') else 'internal' 
-        LOGGER.debug(f"Dropping {ext_int} table {t} if exists")
-        options.connections.hive.cursor.execute(f'''DROP TABLE IF EXISTS `{options.connections.hive.database}`.`{t}`''')
-        LOGGER.info(f"Dropped table {t}")
-        LOGGER.debug(f"Creating {ext_int} table for {t}")
-        LOGGER.debug(f"Create statement:\n{create_stmts[tbls.index(t)]}")
-        options.connections.hive.cursor.execute(create_stmts[tbls.index(t)])
-        LOGGER.info(f"Created {ext_int} table {t}")
+def drop_and_recreate(spec: Tablespec):
     
-def compare_definition(tbls: List[str], create_stmts: List[str], col_dicts: List[Dict]):
-    for t in tbls:
-        if table_exists(options.connections.hive.database, t):
-            recreated = False
-            db_cols = describe_table(options.connections.hive.database, t)
-            for col, dtype in db_cols.items():
-                if col in col_dicts[tbls.index(t)].keys():
-                    if dtype == col_dicts[tbls.index(t)][col].split(' ')[0]: # Compare only the base data type, ignore additional attributes like NOT NULL for this check
-                        continue
-                    else:
-                        LOGGER.warning(f"Table {t} has to be dropped and recreated due to data type mismatch")
-                        drop_and_recreate([t], [create_stmts[tbls.index(t)]])
-                        recreated = True
-                        break
+    ext_int = 'external' if spec.tbl_name.endswith('__x') or spec.tbl_name.endswith('__bx') else 'internal' 
+    LOGGER.debug(f"Dropping {ext_int} table {spec.tbl_name} if exists")
+    options.connections.hive.cursor.execute(f'''DROP TABLE IF EXISTS `{options.connections.hive.database}`.`{spec.tbl_name}`''')
+    LOGGER.info(f"Dropped table {spec.tbl_name}")
+    LOGGER.debug(f"Creating {ext_int} table for {spec.tbl_name}")
+    LOGGER.debug(f"Create statement:\n{spec.create_stmt}")
+    options.connections.hive.cursor.execute(spec.create_stmt)
+    LOGGER.info(f"Created {ext_int} table {spec.tbl_name}")
+    
+def compare_definition(spec: Tablespec) -> int:
+    '''
+    Compares the database column definitions against HVR.
+    Returns:
+    0 - Table definitions match. NOOP
+    1 - Table doesn't exist - CREATE
+    2 - Definition mismatch - DROP & RECREATE
+    '''
+    if table_exists(options.connections.hive.database, spec.tbl_name):
+        db_cols = describe_table(options.connections.hive.database, spec.tbl_name)
+        # col_dict, _ = generate_column_dict(t)
+        for col, dtype in db_cols.items():
+            if col in spec.col_dict.keys():
+                if dtype == spec.col_dict[col].split(' ')[0]: # Compare only the base data type, ignore additional attributes like NOT NULL for this check
+                    continue
                 else:
-                    LOGGER.warning(f"Table {t} has to be dropped and recreated due to column mismatch")
-                    drop_and_recreate([t], [create_stmts[tbls.index(t)]])
-                    recreated = True
-                    break
-            if not recreated:
-                for col in col_dicts[tbls.index(t)]:
-                    if col not in db_cols:
-                        LOGGER.warning(f"Table {t} missing column {col}, recreating")
-                        drop_and_recreate([t], [create_stmts[tbls.index(t)]])
-                        break
-            LOGGER.debug(f"Table {t} definition matches, no recreation needed")
-        else:
-            LOGGER.info(f"Table {t} does not exist")
-            LOGGER.debug(f"Create statement:\n{create_stmts[tbls.index(t)]}")
-            options.connections.hive.cursor.execute(create_stmts[tbls.index(t)])
-            LOGGER.info(f"Created table {t}")
+                    LOGGER.warning(f"Table {spec.tbl_name} has to be dropped and recreated due to data type mismatch")
+                    return 2
+            else:
+                LOGGER.warning(f"Table {spec.tbl_name} has to be dropped and recreated due to column mismatch")
+                return 2
+        for col in spec.col_dict:
+            if col not in db_cols:
+                LOGGER.warning(f"Table {spec.tbl_name} missing column {col}, recreating")
+                return 2
+                    
+        LOGGER.debug(f"Table {spec.tbl_name} definition matches, no recreation needed")
+        return 0
+    else:
+        LOGGER.info(f"Table {spec.tbl_name} does not exist")
+        return 1
 
 def process_table(tbl, refr: bool = False, recreate: bool = False):
+    
+    tbl_ext = create_table(tbl, burst=False, internal=False)
+    tbl_ext_burst = create_table(tbl, burst=True, internal=False)
+    tbl_int = create_table(tbl, burst=False, internal=True)
+    tbl_int_burst = create_table(tbl, burst=True, internal=True)
+    
     if refr:
-        column_dict_ext, ext_tbl_nm, create_stmt_ext = create_table(tbl, burst=False, internal=False)
-        column_dict_int, int_tbl_nm, create_stmt_int = create_table(tbl, burst=False, internal=True)
         if recreate:
             LOGGER.info(f"Agent was called with option `-r`. Table `{tbl}` will be dropped and recreated.")
-            drop_and_recreate([ext_tbl_nm, int_tbl_nm], [create_stmt_ext, create_stmt_int])
-            # In case of refresh we also want to make sure the burst tables are recreated to prevent any issues if the next integrate runs
-            # Comparing definitions are not needed as that is done during the integrate cycles
-            _, ext_tbl_nm_b, create_stmt_ext_b = create_table(tbl, burst=True, internal=False)
-            _, int_tbl_nm_b, create_stmt_int_b = create_table(tbl, burst=True, internal=True)
-            drop_and_recreate([ext_tbl_nm_b, int_tbl_nm_b], [create_stmt_ext_b, create_stmt_int_b])
+            drop_and_recreate(tbl_ext)
+            drop_and_recreate(tbl_int)
+            drop_and_recreate(tbl_ext_burst)
+            drop_and_recreate(tbl_int_burst)
         else:
-            compare_definition([ext_tbl_nm, int_tbl_nm], [create_stmt_ext, create_stmt_int], [column_dict_ext, column_dict_int])
+            for t in [tbl_ext, tbl_int, tbl_ext_burst, tbl_int_burst]:
+                compare_result = compare_definition(t)
+                if compare_result == 1:
+                    LOGGER.debug(f"Create statement:\n{t.create_stmt}")
+                    options.connections.hive.cursor.execute(t.create_stmt)
+                    LOGGER.info(f"Created table {t.tbl_name}")
+                elif compare_result == 2:
+                    drop_and_recreate(t)
+                elif compare_result == 0:
+                    continue
+                else:
+                    LOGGER.warning(f"Unexpected compare result: {compare_result}")
+                    continue
+                
     else:
-        column_dict_ext, ext_tbl_nm, create_stmt_ext = create_table(tbl, burst=True, internal=False)
-        column_dict_int, int_tbl_nm, create_stmt_int = create_table(tbl, burst=True, internal=True)
-        compare_definition([ext_tbl_nm, int_tbl_nm], [create_stmt_ext, create_stmt_int], [column_dict_ext, column_dict_int])
+        for t in [tbl_ext_burst, tbl_int_burst]:
+                compare_result = compare_definition(t)
+                if compare_result == 1:
+                    LOGGER.debug(f"Create statement:\n{t.create_stmt}")
+                    options.connections.hive.cursor.execute(t.create_stmt)
+                    LOGGER.info(f"Created table {t.tbl_name}")
+                elif compare_result == 2:
+                    drop_and_recreate(t)
+                elif compare_result == 0:
+                    continue
+                else:
+                    LOGGER.warning(f"Unexpected compare result: {compare_result}")
+                    continue
 
     # Truncate burst/internal table before loading:
     # - On refresh (no recreate): internal table already exists and may have leftover data
     # - On integrate: burst table must be clean before loading from external
     if refr and not recreate:
-        options.connections.hive.cursor.execute(f"TRUNCATE TABLE `{int_tbl_nm}`")
-        LOGGER.debug(f"Truncated table {int_tbl_nm} before insert")
+        options.connections.hive.cursor.execute(f"TRUNCATE TABLE `{tbl_int.tbl_name}`")
+        LOGGER.debug(f"Truncated table {tbl_int.tbl_name} before insert")
     if not refr:
-        options.connections.hive.cursor.execute(f"TRUNCATE TABLE `{int_tbl_nm}`")
-        LOGGER.debug(f"Truncated table {int_tbl_nm} before insert")
+        options.connections.hive.cursor.execute(f"TRUNCATE TABLE `{tbl_int_burst.tbl_name}`")
+        LOGGER.debug(f"Truncated table {tbl_int_burst.tbl_name} before insert")
     
-    LOGGER.debug(f"Inserting data into '{int_tbl_nm}' from '{ext_tbl_nm}'")
-    options.connections.hive.cursor.execute(insert_data(ext_tbl_nm, int_tbl_nm, column_dict_ext, column_dict_int))
-    LOGGER.info(f"Data inserted into '{int_tbl_nm}'")
+    if refr:
+        LOGGER.debug(f"Inserting data into '{tbl_int.tbl_name}' from '{tbl_ext.tbl_name}'")
+        options.connections.hive.cursor.execute(insert_data(tbl_ext, tbl_int))
+        LOGGER.info(f"Data inserted into '{tbl_int.tbl_name}'")
+    else:
+        LOGGER.debug(f"Inserting data into '{tbl_int_burst.tbl_name}' from '{tbl_ext_burst.tbl_name}'")
+        options.connections.hive.cursor.execute(insert_data(tbl_ext_burst, tbl_int_burst))
+        LOGGER.info(f"Data inserted into '{tbl_int_burst.tbl_name}'")
     
     if not refr:
-        LOGGER.info(f"Merging data from {int_tbl_nm} into {tbl}")
-        if not table_exists(options.connections.hive.database, tbl):
-            LOGGER.error(f"Target base table {tbl} doesn't exist.")
-            raise ValueError(f"Target base table {tbl} doesn't exist.")
-        base_cols = describe_table(options.connections.hive.database, tbl)
-        merge_data(int_tbl_nm, tbl, column_dict_int, base_cols)
+        LOGGER.info(f"Merging data from {tbl_int_burst.tbl_name} into {tbl_int.tbl_name}")
+        if not table_exists(options.connections.hive.database, tbl_int.tbl_name):
+            LOGGER.error(f"Target base table {tbl_int.tbl_name} doesn't exist.")
+            raise ValueError(f"Target base table {tbl_int.tbl_name} doesn't exist.")
+        merge_data(tbl_int_burst, tbl_int)
     
     LOGGER.info(f"Archiving files on HDFS for table {tbl}")
     archive_files(tbl)

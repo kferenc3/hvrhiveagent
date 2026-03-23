@@ -1132,10 +1132,10 @@ def merge_data(src_tbl: Tablespec, tgt_tbl: Tablespec):
     '''
     # Determine keys, ON clause and columns for insert
     try:
-        keys = options.table_keys[tgt_tbl.tbl_name]
+        keys = options.table_keys[tgt_tbl.tbl]
     except KeyError:
-        LOGGER.error(f"Table {tgt_tbl.tbl_name} not in HVR_TBL_KEYS")
-        raise KeyError(f"Table {tgt_tbl.tbl_name} not in HVR_TBL_KEYS")
+        LOGGER.error(f"Table {tgt_tbl.tbl} not in HVR_TBL_KEYS")
+        raise KeyError(f"Table {tgt_tbl.tbl} not in HVR_TBL_KEYS")
     cols_for_insert = ", ".join(f"`{c}`" for c in [col for col in src_tbl.col_dict.keys() if col in tgt_tbl.col_dict.keys()])
     on_clause = " AND ".join(f"bas_.`{k}` = bur_.`{k}`" for k in keys if k in tgt_tbl.col_dict.keys() and k in src_tbl.col_dict.keys())
     if not on_clause:
@@ -1237,7 +1237,7 @@ def merge_data(src_tbl: Tablespec, tgt_tbl: Tablespec):
         extra_vals.append(f"`hvr_change_time`")
     
     # No suffix removal is needed here compared to the insert as merge is always done on the main target
-    if has_default_partition(tgt_tbl.tbl_name):
+    if has_default_partition(tgt_tbl.tbl):
         extra_cols.append(f"`partition_date`")
         extra_vals.append(f"CAST(`hvr_change_time` AS DATE)")
 

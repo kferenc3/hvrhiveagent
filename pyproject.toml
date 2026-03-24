@@ -1,7 +1,7 @@
 [project]
 name = "hvrhiveagent"
 version = "0.1.0"
-description = "Add your description here"
+description = "HVR agent to load data into Apache Hive ACID"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
@@ -23,3 +23,6 @@ dependencies = [
 hive = "pyhive.sqlalchemy_hive:HiveDialect"
 "hive.http" = "pyhive.sqlalchemy_hive:HiveHTTPDialect"
 "hive.https" = "pyhive.sqlalchemy_hive:HiveHTTPSDialect"
+
+[tool.setuptools]
+py-modules = ["hvrhiveagent", "hiveconn", "hvr_pwd_encrypt"]

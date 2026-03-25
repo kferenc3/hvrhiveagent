@@ -1,3 +1,5 @@
+[![codecov](https://codecov.io/gh/kferenc3/hvrhiveagent/branch/main/graph/badge.svg?token=ECR5ZZSWTG)](https://codecov.io/gh/kferenc3/hvrhiveagent)
+
 # HVR Hive Agent
 
 `hvrhiveagent` is a lightweight AgentPlugin that refreshes and integrates HVR data into Hive ACID tables staged on HDFS. The agent authenticates against an HVR hub through an encrypted connection string, connects to Hive via `pyhive` (using a custom SSL-aware transport wrapper in `hiveconn.py`), and orchestrates HDFS file handling through `pyarrow`.

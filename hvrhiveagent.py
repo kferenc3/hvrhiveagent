@@ -417,7 +417,7 @@ class HiveClient(BaseClient):
         self.cursor = self.connection.cursor()
 
     def init_connection(self):
-        cert_path = CA_TRUSTSTORE_PATH
+        cert_path = options.verify_ssl if isinstance(options.verify_ssl, str) else CA_TRUSTSTORE_PATH
         if not os.path.exists(cert_path):
             raise FileNotFoundError(f"SSL cert not found: {cert_path}")
         if self.password:

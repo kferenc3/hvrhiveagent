@@ -411,8 +411,9 @@ class HvrClient(BaseClient):
 
 class HiveClient(BaseClient):
     # hive.Connection(host=host, port=port, username=user, database=database)
-    def __init__(self, connection_string: Tuple[str,None] = None):
+    def __init__(self, connection_string: Tuple[str,None] = None, options: Options = None):
         self.connection_string = connection_string
+        self.options = options
         parsed = self.parse_connect_string()
         self.username = parsed['username']
         self.host = parsed['host']
@@ -423,7 +424,7 @@ class HiveClient(BaseClient):
         self.cursor = self.connection.cursor()
 
     def init_connection(self):
-        cert_path = options.verify_ssl if isinstance(options.verify_ssl, str) else CA_TRUSTSTORE_PATH
+        cert_path = self.options.verify_ssl if isinstance(self.options.verify_ssl, str) else CA_TRUSTSTORE_PATH
         if not os.path.exists(cert_path):
             raise FileNotFoundError(f"SSL cert not found: {cert_path}")
         if self.password:
@@ -608,7 +609,7 @@ def process_args(argv) -> Options:
     else:
         raise Exception("No HVR connection string was supplied.")
     if options.hive_connect_string:
-        options.connections.hive = HiveClient(options.hive_connect_string)
+        options.connections.hive = HiveClient(options.hive_connect_string, options)
         LOGGER.debug(f"Successfully connected to Hive")
     else:
         raise Exception("No Hive connection string was supplied.")

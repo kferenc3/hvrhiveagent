@@ -1,10 +1,12 @@
 """
-Tests for HiveClient.parse_connect_string — Hive connection string parsing,
-including direct-host and ZooKeeper-based service discovery.
+Tests for HiveClient — connection string parsing and __init__ / init_connection behaviour.
 """
+import os
+import tempfile
 import pytest
+from unittest.mock import MagicMock, patch
 import hvrhiveagent
-from conftest import make_hive_client
+from conftest import make_hive_client, make_options
 
 
 # ---------------------------------------------------------------------------
@@ -102,3 +104,55 @@ def test_zookeeper_selects_host_from_node_data(monkeypatch):
     assert result["password"] == "enc(pass)"
     assert FakeKazooClient.last_instance.started is True
     assert FakeKazooClient.last_instance.stopped is True
+
+
+# ---------------------------------------------------------------------------
+# __init__ — database selection and options wiring
+# ---------------------------------------------------------------------------
+
+def _make_full_client(monkeypatch, decrypted_connect, opts):
+    """Construct a HiveClient via __init__ with a mocked connection."""
+    mock_conn = MagicMock()
+    mock_conn.cursor.return_value = MagicMock()
+    monkeypatch.setattr(hvrhiveagent, "hive_connect", lambda **_: mock_conn)
+    with patch.object(hvrhiveagent.HiveClient, "pwd_en_de_crypt", return_value=decrypted_connect):
+        return hvrhiveagent.HiveClient("encrypted", opts)
+
+
+def test_database_falls_back_to_parsed_when_hive_db_empty(monkeypatch):
+    opts = make_options()
+    opts.verify_ssl = True
+    opts.hive_db = ""
+    monkeypatch.setattr(hvrhiveagent, "CA_TRUSTSTORE_PATH", "/dev/null")
+    client = _make_full_client(monkeypatch, "hivehost 10000 parsed_db myuser", opts)
+    assert client.database == "parsed_db"
+
+
+def test_hive_db_overrides_parsed_database(monkeypatch):
+    opts = make_options()
+    opts.verify_ssl = True
+    opts.hive_db = "override_db"
+    monkeypatch.setattr(hvrhiveagent, "CA_TRUSTSTORE_PATH", "/dev/null")
+    client = _make_full_client(monkeypatch, "hivehost 10000 parsed_db myuser", opts)
+    assert client.database == "override_db"
+
+
+def test_init_connection_uses_verify_ssl_string_as_cert_path(monkeypatch, tmp_path):
+    cert = tmp_path / "ca.pem"
+    cert.write_text("fake cert")
+    opts = make_options()
+    opts.verify_ssl = str(cert)
+    opts.hive_db = ""
+    client = _make_full_client(monkeypatch, "hivehost 10000 mydb myuser", opts)
+    assert client.options.verify_ssl == str(cert)
+
+
+def test_init_connection_falls_back_to_ca_truststore_when_verify_ssl_is_bool(monkeypatch, tmp_path):
+    cert = tmp_path / "ca.pem"
+    cert.write_text("fake cert")
+    opts = make_options()
+    opts.verify_ssl = True
+    opts.hive_db = ""
+    monkeypatch.setattr(hvrhiveagent, "CA_TRUSTSTORE_PATH", str(cert))
+    client = _make_full_client(monkeypatch, "hivehost 10000 mydb myuser", opts)
+    assert client.options.verify_ssl is True

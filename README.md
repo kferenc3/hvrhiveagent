@@ -115,6 +115,7 @@ The agent consumes several environment variables. Set them in the HVR channel de
 | --- | --- | --- |
 | `HVR_HIVEAGENT_HVRCONNECT` | Yes | Encrypted hub connection string. Decrypts to `<uri> <username> pwd\|refr <secret>`. |
 | `HVR_HIVEAGENT_HIVECONNECT` | Yes | Encrypted Hive connection string. Decrypts to `host port database username [password]`. Use `zookeeper` as host for ZooKeeper discovery. |
+| `HVR_HIVEAGENT_DATABASE` | No | Override the target database if the target is not the db used in the `HIVECONNECT` string |
 | `HVR_HIVEAGENT_STAGINGDB` | Yes | HDFS location the database can access, e.g. `hdfs://hostname:port/path`. |
 | `HDFS_HOST` / `HDFS_PORT` | Yes | Hadoop NameNode host and port for `pyarrow.fs.HadoopFileSystem`. |
 | `HVR_ENCRYPT_PRIVKEY` / `HVR_ENCRYPT_PUBKEY` | Yes | Absolute paths to the RSA key pair. |

@@ -60,6 +60,11 @@
 #        Base64 text returned by `hvr_pwd_encrypt.py`. 
 #        Decrypts to `host port database username [password]` where password is optional. 
 #        Host should be `zookeeper` if the service discovery is zookeeper
+#     
+#     HVR_HIVEAGENT_DATABASE
+#        Hive database to use for the target tables. This variable is optional. Its main purpose is to override the target database specified in the hive connect string, 
+#        which is useful when the same hive connect string is used for multiple agents with different target databases. 
+#        If not provided, the database specified in the hive connect string will be used.
 #
 #     HVR_HIVEAGENT_ZOOKEEPER
 #        Comma separated list of zookeeper hosts used when `zookeeper` is provided as hive host in the hive connect string.
@@ -173,6 +178,7 @@ class Options:
     verify_ssl = CA_TRUSTSTORE_PATH
     isdeleted = ''
     integ_tstamp = ''
+    hive_db = ''
     #locgroup = ''
     #agent_env = {}
     #dsn = None
@@ -411,7 +417,7 @@ class HiveClient(BaseClient):
         self.username = parsed['username']
         self.host = parsed['host']
         self.port = parsed['port']
-        self.database = parsed['database']
+        self.database = options.hive_db if options.hive_db else parsed['database']
         self.password = parsed.get('password','')
         self.connection = self.init_connection()
         self.cursor = self.connection.cursor()
@@ -570,6 +576,7 @@ def process_args(argv) -> Options:
     options.staging_db  = os.getenv('HVR_HIVEAGENT_STAGINGDB', '')
     options.distribution_keys = os.getenv('HVR_HIVEAGENT_DISTKEYS', '')
     options.partition_keys = os.getenv('HVR_HIVEAGENT_PARTKEYS', '')
+    options.hive_db = os.getenv('HVR_HIVEAGENT_DATABASE', '')
     options.hvr_connect_string = os.getenv('HVR_HIVEAGENT_HVRCONNECT', '')
     options.hive_connect_string = os.getenv('HVR_HIVEAGENT_HIVECONNECT', '')
     try:

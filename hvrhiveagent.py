@@ -570,6 +570,10 @@ def process_args(argv) -> Options:
     if len(options.tables) != len(os.getenv('HVR_TBL_KEYS', '').split(':')):
         LOGGER.warning("The number of tables and table keys provided do not match.")
     options.table_keys = {tbl: keys.split(',') for tbl, keys in zip(options.tables, os.getenv('HVR_TBL_KEYS', '').split(':'))}
+    LOGGER.debug(f'HVR_TBL_NAMES: {os.getenv("HVR_TBL_NAMES", "")}')
+    LOGGER.debug(f'HVR_BASE_NAMES: {os.getenv("HVR_BASE_NAMES", "")}')
+    LOGGER.debug(f'HVR_TBL_KEYS: {os.getenv("HVR_TBL_KEYS", "")}')
+    LOGGER.debug(f'Parsed table keys: {options.table_keys}')
     options.columns    = os.getenv('HVR_COL_NAMES', '').split(':')
     options.hdfs_host  = os.getenv('HDFS_HOST', '')
     options.hdfs_port  = int(os.getenv('HDFS_PORT', '9000'))
@@ -1151,6 +1155,9 @@ def merge_data(src_tbl: Tablespec, tgt_tbl: Tablespec):
             f"Cannot build MERGE ON clause for `{tgt_tbl.tbl_name}`: "
             f"no valid key columns found in both src and tgt"
         )
+    LOGGER.debug(f'merge tgt={tgt_tbl.tbl_name} src={src_tbl.tbl_name} keys={keys} on_clause={on_clause}')
+    LOGGER.debug(f'tgt cols: {list(tgt_tbl.col_dict.keys())}')
+    LOGGER.debug(f'src cols: {list(src_tbl.col_dict.keys())}')
     key_partition = ", ".join(f"`{k}`" for k in keys if k != 'hvr_change_sequence')
     missing_keys = [k for k in keys if (k not in tgt_tbl.col_dict or k not in src_tbl.col_dict) and not k.startswith('hvr_')]
     if missing_keys:

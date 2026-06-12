@@ -907,7 +907,8 @@ def generate_column_dict(tbl_name: str, internal: bool = False, burst: bool = Fa
         column_dict['hvr_change_time'] = "timestamp" if internal else "varchar(50)"
 
     if not dist_key_from_variable and dist_keys:
-        options.distribution_keys += f";{tbl_name}:{','.join(dist_keys)}"
+        separator = ';' if options.distribution_keys else ''
+        options.distribution_keys += f"{separator}{tbl_name}:{','.join(dist_keys)}"
     
     return column_dict, primary_keys
 

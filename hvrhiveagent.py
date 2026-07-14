@@ -580,6 +580,7 @@ def process_args(argv) -> Options:
     options.staging_hvr = os.getenv('HVR_FILE_LOC', '')
     options.staging_db  = os.getenv('HVR_HIVEAGENT_STAGINGDB', '')
     options.distribution_keys = os.getenv('HVR_HIVEAGENT_DISTKEYS', '')
+    LOGGER.debug(f"HVR_HIVEAGENT_DISTKEYS: {options.distribution_keys}")
     options.partition_keys = os.getenv('HVR_HIVEAGENT_PARTKEYS', '')
     options.hive_db = os.getenv('HVR_HIVEAGENT_DATABASE', '')
     options.hvr_connect_string = os.getenv('HVR_HIVEAGENT_HVRCONNECT', '')
@@ -741,9 +742,12 @@ def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Table
             dist_keys = []
             dist_key_list = options.distribution_keys.split(';')
             for tbl_keys in dist_key_list:
-                d_tbl, keys = tbl_keys.split(':')
-                if d_tbl == tbl_spec.tbl:
-                    dist_keys = keys.split(',')
+                if ':' in tbl_keys:
+                    d_tbl, keys = tbl_keys.split(':', 1)
+                    if d_tbl.strip() == tbl_spec.tbl:
+                        dist_keys = [k.strip() for k in keys.split(',')]
+                else:
+                    LOGGER.warning(f"Invalid distribution key format for table {tbl_spec.tbl}, skipping distribution keys. Expected format: tbl1:key1,key2;tbl2:key1,key2,key3")
             if dist_keys != []:
                 for key in dist_keys:
                     crt_end += f"`{key}`, "
@@ -880,7 +884,8 @@ def generate_column_dict(tbl_name: str, internal: bool = False, burst: bool = Fa
             if ':' in entry:
                 t, keys = entry.split(':', 1)
                 dist_key_map[t.strip()] = [k.strip() for k in keys.split(',')]
-
+            else:
+                LOGGER.warning(f"Invalid distribution key entry '{entry}', expected format 'table:key1,key2,...'")
     dist_keys = dist_key_map.get(tbl_name, [])
     dist_key_from_variable = bool(dist_keys)
 
@@ -1355,10 +1360,14 @@ def compare_definition(spec: Tablespec) -> int:
                 if dtype == spec.col_dict[col].split(' ')[0]: # Compare only the base data type, ignore additional attributes like NOT NULL for this check
                     continue
                 else:
-                    LOGGER.warning(f"Table {spec.tbl_name} has to be dropped and recreated due to data type mismatch")
+                    LOGGER.warning(f"Table {spec.tbl_name} has to be dropped and recreated due to data type mismatch: {col}: {dtype} != {spec.col_dict[col]}")
                     return 2
+            elif col == 'partition_date': # Ignore partition column, as it will not be part of the HVR definition
+                continue
+            elif col in options.partition_keys: # Ignore partition column, as it will not be part of the HVR definition
+                continue
             else:
-                LOGGER.warning(f"Table {spec.tbl_name} has to be dropped and recreated due to column mismatch")
+                LOGGER.warning(f"Table {spec.tbl_name} has to be dropped and recreated due to column mismatch: {col} not in HVR definition")
                 return 2
         for col in spec.col_dict:
             if col not in db_cols:

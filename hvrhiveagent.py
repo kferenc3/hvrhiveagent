@@ -578,7 +578,9 @@ def process_args(argv) -> Options:
     options.hdfs_host  = os.getenv('HDFS_HOST', '')
     options.hdfs_port  = int(os.getenv('HDFS_PORT', '9000'))
     options.staging_hvr = os.getenv('HVR_FILE_LOC', '')
+    LOGGER.debug(f"HVR_FILE_LOC: {options.staging_hvr}")
     options.staging_db  = os.getenv('HVR_HIVEAGENT_STAGINGDB', '')
+    LOGGER.debug(f"HVR_HIVEAGENT_STAGINGDB: {options.staging_db}")
     options.distribution_keys = os.getenv('HVR_HIVEAGENT_DISTKEYS', '')
     LOGGER.debug(f"HVR_HIVEAGENT_DISTKEYS: {options.distribution_keys}")
     options.partition_keys = os.getenv('HVR_HIVEAGENT_PARTKEYS', '')
@@ -640,7 +642,7 @@ def _ideal_bucket_count(tbl: str) -> int:
     CSV_TO_ORC_RATIO = 7  # ORC is ~5-10x smaller than CSV; 7 is a conservative midpoint
     target_bytes = TARGET_BUCKET_MB * 1024 * 1024
 
-    parsed = parse.urlparse(options.staging_hvr)
+    parsed = parse.urlparse(options.staging_db)
     table_dir = f"{parsed.path.rstrip('/')}/{tbl}"
     try:
         infos = options.connections.hdfs.connection.get_file_info(
@@ -992,21 +994,36 @@ def convert_datatypes(dtype, attrs):
         LOGGER.warning(f"Unknown data type '{dtype}', defaulting to varchar(255)")
         return "varchar(255)"
 
+def _resolve_staging_path(file_path, staging_root):
+    """Resolve a file path from options.files to an absolute HDFS path.
+
+    Depending on the channel setup the staging root and the list of file names can contain 
+    overlapping sections (e.g Staging root: hdfs://localhost:9000/data/hvr6/ora19_hdfs; file name: ora19_hdfs/testtable/20260722130400619.csv)
+    This function normalizes those overlaps for the two file archive functions.
+    """
+    if file_path.startswith("hdfs://") or file_path.startswith("/"):
+        return file_path
+    rel = file_path.lstrip('/')
+    staging_basename = posixpath.basename(staging_root.rstrip('/'))
+    if rel == staging_basename or rel.startswith(staging_basename + '/'):
+        rel = rel[len(staging_basename):].lstrip('/')
+    return f"{staging_root}/{rel}"
+
 def archive_stale_files():
     """
     Move any CSV files in the staging directory that are NOT listed in options.files
-    to {options.staging_hvr}/_hvr_archive. Called once before processing any tables
+    to {options.staging_db}/_hvr_archive. Called once before processing any tables
     to prevent stale files from causing data issues in Hive.
     """
-    if not options.staging_hvr:
-        raise ValueError("options.staging_hvr must be set before archiving stale files")
+    if not options.staging_db:
+        raise ValueError("options.staging_db must be set before archiving stale files")
 
-    parsed_root = parse.urlparse(options.staging_hvr)
+    parsed_root = parse.urlparse(options.staging_db)
     staging_root = None
     if parsed_root.scheme == 'hdfs' and parsed_root.netloc:
         staging_root = parsed_root.path or '/'
     if not staging_root:
-        raise ValueError("Invalid staging HVR path: {}".format(options.staging_hvr))
+        raise ValueError("Invalid staging HVR path: {}".format(options.staging_db))
 
     archive_root = f"{staging_root}/_hvr_archive"
 
@@ -1017,11 +1034,8 @@ def archive_stale_files():
             file_path = raw_path.strip()
             if not file_path:
                 continue
-            if file_path.startswith("hdfs://") or file_path.startswith("/"):
-                known_files.add(file_path)
-            else:
-                known_files.add(f"{staging_root}/{file_path.lstrip('/')}")
-
+            known_files.add(_resolve_staging_path(file_path, staging_root))
+    LOGGER.debug(f"List of known files: {''.join(known_files)}")
     # List all files recursively, skip the archive subtree
     selector = fs.FileSelector(staging_root, recursive=True)
     all_infos = options.connections.hdfs.connection.get_file_info(selector)
@@ -1054,22 +1068,22 @@ def archive_stale_files():
 
 def archive_files(tbl):
     """
-    Move the files listed in options.files into {options.staging_hvr}/_hvr_archive.
+    Move the files listed in options.files into {options.staging_db}/_hvr_archive.
     Creates the archive directory (and any necessary parents) when missing.
     """
-    if not options.staging_hvr:
-        raise ValueError("options.staging_hvr must be set before archiving files")
+    if not options.staging_db:
+        raise ValueError("options.staging_db must be set before archiving files")
 
     if not options.files:
         LOGGER.debug("No files provided in options.files; nothing to archive")
         return
 
-    parsed_root = parse.urlparse(options.staging_hvr)
+    parsed_root = parse.urlparse(options.staging_db)
     staging_root = None
     if parsed_root.scheme == 'hdfs' and parsed_root.netloc:
         staging_root = parsed_root.path or '/'
     if not staging_root:
-        raise ValueError("Invalid staging HVR path: {}".format(options.staging_hvr))
+        raise ValueError("Invalid staging HVR path: {}".format(options.staging_db))
     archive_root = f"{staging_root}/_hvr_archive"
     options.connections.hdfs.connection.create_dir(archive_root, recursive=True)
 
@@ -1082,11 +1096,7 @@ def archive_files(tbl):
             if not file_path:
                 continue
 
-            # Treat bare filenames as relative to the staging root.
-            if file_path.startswith("hdfs://") or file_path.startswith("/"):
-                src_path = file_path
-            else:
-                src_path = f"{staging_root}/{file_path.lstrip('/')}"
+            src_path = _resolve_staging_path(file_path, staging_root)
 
             
             info = options.connections.hdfs.connection.get_file_info(src_path)
@@ -1168,7 +1178,7 @@ def merge_data(src_tbl: Tablespec, tgt_tbl: Tablespec):
     missing_keys = [k for k in keys if (k not in tgt_tbl.col_dict or k not in src_tbl.col_dict) and not k.startswith('hvr_')]
     if missing_keys:
         LOGGER.warning(f"Missing key columns for merge condition: {missing_keys}. This may lead to incorrect merges if there are multiple records with the same key values.")
-    if len(keys) == len([c for c in tgt_tbl.col_dict if not c.startswith('hvr_')]):
+    if len([k for k in keys if not k.startswith('hvr_')]) == len([c for c in tgt_tbl.col_dict if not c.startswith('hvr_')]):
         LOGGER.warning(f"All columns are defined as keys for table `{tgt_tbl.tbl_name}`. This may lead to duplicate rows in the target.")
     
     # Stats for logging and to determine if a truncate occurred, which requires special handling
@@ -1468,8 +1478,8 @@ def main():
             LOGGER.info(f"Table(s) to process: {tbls}")
             cols = options.columns
             LOGGER.debug(f"Column names: {cols}")
-            if options.staging_hvr != '':
-                    LOGGER.debug(f"Staging HVR location set to: {options.staging_hvr}")
+            if options.staging_db != '':
+                    LOGGER.debug(f"Staging DB location set to: {options.staging_db}")
             LOGGER.debug(f"File names: {options.files}")
             
             archive_stale_files()

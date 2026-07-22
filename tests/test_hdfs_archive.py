@@ -21,18 +21,18 @@ def _file_info(path, file_type=fs.FileType.File):
 # archive_stale_files
 # ---------------------------------------------------------------------------
 
-def test_archive_stale_files_empty_staging_hvr_raises(monkeypatch):
+def test_archive_stale_files_empty_staging_db_raises(monkeypatch):
     opts = make_options()
-    opts.staging_hvr = ''
+    opts.staging_db = ''
     monkeypatch.setattr(hvrhiveagent, 'options', opts, raising=False)
 
-    with pytest.raises(ValueError, match="options.staging_hvr must be set"):
+    with pytest.raises(ValueError, match="options.staging_db must be set"):
         hvrhiveagent.archive_stale_files()
 
 
 def test_archive_stale_files_invalid_scheme_raises(monkeypatch):
     opts = make_options()
-    opts.staging_hvr = 'file:///local/path'
+    opts.staging_db = 'file:///local/path'
     monkeypatch.setattr(hvrhiveagent, 'options', opts, raising=False)
 
     with pytest.raises(ValueError, match="Invalid staging HVR path"):
@@ -41,7 +41,7 @@ def test_archive_stale_files_invalid_scheme_raises(monkeypatch):
 
 def test_archive_stale_files_no_stale_files_does_not_move(monkeypatch):
     opts = make_options()
-    opts.staging_hvr = 'hdfs://namenode:8020/staging/hvr'
+    opts.staging_db = 'hdfs://namenode:8020/staging/hvr'
     opts.files = ['/staging/hvr/orders/data.csv']
 
     opts.connections.hdfs.connection.get_file_info.return_value = [
@@ -56,7 +56,7 @@ def test_archive_stale_files_no_stale_files_does_not_move(monkeypatch):
 
 def test_archive_stale_files_stale_csv_moved_to_archive(monkeypatch):
     opts = make_options()
-    opts.staging_hvr = 'hdfs://namenode:8020/staging/hvr'
+    opts.staging_db = 'hdfs://namenode:8020/staging/hvr'
     opts.files = ['/staging/hvr/orders/known.csv']
 
     opts.connections.hdfs.connection.get_file_info.return_value = [
@@ -78,18 +78,18 @@ def test_archive_stale_files_stale_csv_moved_to_archive(monkeypatch):
 # archive_files
 # ---------------------------------------------------------------------------
 
-def test_archive_files_empty_staging_hvr_raises(monkeypatch):
+def test_archive_files_empty_staging_db_raises(monkeypatch):
     opts = make_options()
-    opts.staging_hvr = ''
+    opts.staging_db = ''
     monkeypatch.setattr(hvrhiveagent, 'options', opts, raising=False)
 
-    with pytest.raises(ValueError, match="options.staging_hvr must be set"):
+    with pytest.raises(ValueError, match="options.staging_db must be set"):
         hvrhiveagent.archive_files('orders')
 
 
 def test_archive_files_empty_files_list_does_not_move(monkeypatch):
     opts = make_options()
-    opts.staging_hvr = 'hdfs://namenode:8020/staging/hvr'
+    opts.staging_db = 'hdfs://namenode:8020/staging/hvr'
     opts.files = []
     monkeypatch.setattr(hvrhiveagent, 'options', opts, raising=False)
 
@@ -99,7 +99,7 @@ def test_archive_files_empty_files_list_does_not_move(monkeypatch):
 
 def test_archive_files_matching_file_is_moved(monkeypatch):
     opts = make_options()
-    opts.staging_hvr = 'hdfs://namenode:8020/staging/hvr'
+    opts.staging_db = 'hdfs://namenode:8020/staging/hvr'
     opts.files = ['/staging/hvr/orders/orders_001.csv']
 
     mock_info = MagicMock()
@@ -114,7 +114,7 @@ def test_archive_files_matching_file_is_moved(monkeypatch):
 
 def test_archive_files_non_file_type_is_skipped(monkeypatch):
     opts = make_options()
-    opts.staging_hvr = 'hdfs://namenode:8020/staging/hvr'
+    opts.staging_db = 'hdfs://namenode:8020/staging/hvr'
     opts.files = ['/staging/hvr/orders/orders_001.csv']
 
     mock_info = MagicMock()
@@ -129,7 +129,7 @@ def test_archive_files_non_file_type_is_skipped(monkeypatch):
 
 def test_archive_files_absolute_hdfs_path_used_as_src(monkeypatch):
     opts = make_options()
-    opts.staging_hvr = 'hdfs://namenode:8020/staging/hvr'
+    opts.staging_db = 'hdfs://namenode:8020/staging/hvr'
     opts.files = ['hdfs://namenode:8020/staging/hvr/orders/file.csv']
 
     mock_info = MagicMock()
@@ -146,7 +146,7 @@ def test_archive_files_absolute_hdfs_path_used_as_src(monkeypatch):
 
 def test_archive_files_relative_path_prefixed_with_staging_root(monkeypatch):
     opts = make_options()
-    opts.staging_hvr = 'hdfs://namenode:8020/staging/hvr'
+    opts.staging_db = 'hdfs://namenode:8020/staging/hvr'
     opts.files = ['orders/file.csv']
 
     mock_info = MagicMock()

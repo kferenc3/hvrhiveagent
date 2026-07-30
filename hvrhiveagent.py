@@ -994,6 +994,11 @@ def convert_datatypes(dtype, attrs):
         LOGGER.warning(f"Unknown data type '{dtype}', defaulting to varchar(255)")
         return "varchar(255)"
 
+def _normalize_parts(path):
+    if path.startswith("hdfs://"):
+        path = path.split("//", 1)[1].split("/", 1)[-1]
+    return [p for p in path.split("/") if p]
+
 def _resolve_staging_path(file_path, staging_root):
     """Resolve a file path from options.files to an absolute HDFS path.
 
@@ -1001,13 +1006,19 @@ def _resolve_staging_path(file_path, staging_root):
     overlapping sections (e.g Staging root: hdfs://localhost:9000/data/hvr6/ora19_hdfs; file name: ora19_hdfs/testtable/20260722130400619.csv)
     This function normalizes those overlaps for the two file archive functions.
     """
-    if file_path.startswith("hdfs://") or file_path.startswith("/"):
-        return file_path
-    rel = file_path.lstrip('/')
-    staging_basename = posixpath.basename(staging_root.rstrip('/'))
-    if rel == staging_basename or rel.startswith(staging_basename + '/'):
-        rel = rel[len(staging_basename):].lstrip('/')
-    return f"{staging_root}/{rel}"
+    staging_parts = _normalize_parts(staging_root)
+    file_parts = _normalize_parts(file_path)
+    
+    # Find the longest suffix of staging_parts that matches a prefix of file_parts
+    for k in range(len(staging_parts), 0, -1):
+        if staging_parts[-k:] == file_parts[:k]:
+            rel_parts = file_parts[k:]
+            break
+    else:
+        rel_parts = file_parts
+
+    return staging_root.rstrip('/') + '/' + '/'.join(rel_parts)
+
 
 def archive_stale_files():
     """

@@ -1006,6 +1006,9 @@ def _resolve_staging_path(file_path, staging_root):
     overlapping sections (e.g Staging root: hdfs://localhost:9000/data/hvr6/ora19_hdfs; file name: ora19_hdfs/testtable/20260722130400619.csv)
     This function normalizes those overlaps for the two file archive functions.
     """
+    if file_path.startswith("hdfs://") or file_path.startswith("/"):
+        return file_path
+
     staging_parts = _normalize_parts(staging_root)
     file_parts = _normalize_parts(file_path)
     

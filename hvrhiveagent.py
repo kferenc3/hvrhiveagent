@@ -710,7 +710,7 @@ def create_table(tbl: str, burst: bool = False, internal: bool = False) -> Table
         col_dict = tbl_spec.col_dict.copy()
         crt_end = ")\nROW FORMAT SERDE \n 'org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe'\nWITH SERDEPROPERTIES ("
         serde_props, tbl_props = get_csv_format()
-        crt_end += f"\n  {serde_props})\nSTORED AS TEXTFILE LOCATION '{options.staging_db}/{tbl_spec.tbl}/'\nTBLPROPERTIES (\n    {tbl_props})"
+        crt_end += f"\n  {serde_props})\nSTORED AS TEXTFILE LOCATION '{options.staging_db.rstrip('/')}/{tbl_spec.tbl}/'\nTBLPROPERTIES (\n    {tbl_props})"
     else:
         col_dict = tbl_spec.col_dict.copy()
         if options.partition_keys != '':
@@ -1022,7 +1022,6 @@ def _resolve_staging_path(file_path, staging_root):
 
     return staging_root.rstrip('/') + '/' + '/'.join(rel_parts)
 
-
 def archive_stale_files():
     """
     Move any CSV files in the staging directory that are NOT listed in options.files
@@ -1035,7 +1034,7 @@ def archive_stale_files():
     parsed_root = parse.urlparse(options.staging_db)
     staging_root = None
     if parsed_root.scheme == 'hdfs' and parsed_root.netloc:
-        staging_root = parsed_root.path or '/'
+        staging_root = (parsed_root.path or '/').rstrip('/')
     if not staging_root:
         raise ValueError("Invalid staging HVR path: {}".format(options.staging_db))
 
@@ -1049,7 +1048,7 @@ def archive_stale_files():
             if not file_path:
                 continue
             known_files.add(_resolve_staging_path(file_path, staging_root))
-    LOGGER.debug(f"List of known files: {''.join(known_files)}")
+    LOGGER.debug(f"List of known files: {', '.join(known_files)}")
     # List all files recursively, skip the archive subtree
     selector = fs.FileSelector(staging_root, recursive=True)
     all_infos = options.connections.hdfs.connection.get_file_info(selector)
@@ -1057,7 +1056,7 @@ def archive_stale_files():
         info for info in all_infos
         if info.type == fs.FileType.File
         and info.path.endswith('.csv')
-        and not info.path.startswith(f"{staging_root}/_hvr_archive")
+        and not info.path.startswith(archive_root + "/")
         and info.path not in known_files
     ]
 
@@ -1095,7 +1094,7 @@ def archive_files(tbl):
     parsed_root = parse.urlparse(options.staging_db)
     staging_root = None
     if parsed_root.scheme == 'hdfs' and parsed_root.netloc:
-        staging_root = parsed_root.path or '/'
+        staging_root = (parsed_root.path or '/').rstrip('/')
     if not staging_root:
         raise ValueError("Invalid staging HVR path: {}".format(options.staging_db))
     archive_root = f"{staging_root}/_hvr_archive"
@@ -1103,8 +1102,9 @@ def archive_files(tbl):
 
     for tbl_files in options.files:
         for raw_path in tbl_files.split(','):
-            if tbl in raw_path:
-                file_path = raw_path.strip()
+            path = raw_path.strip()
+            if tbl in _normalize_parts(path):
+                file_path = path
             else:
                 file_path = None
             if not file_path:

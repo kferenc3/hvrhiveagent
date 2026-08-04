@@ -649,6 +649,8 @@ def _ideal_bucket_count(tbl: str) -> int:
             fs.FileSelector(table_dir, recursive=True)
         )
         csv_bytes = sum(info.size for info in infos if info.type == fs.FileType.File)
+        for info in infos:
+            LOGGER.debug(f"Found HDFS file: {info.path} ({info.size} bytes)")
     except Exception as e:
         LOGGER.warning(f"Could not read HDFS staging size for {tbl}: {e}; defaulting to 1 bucket")
         return 1
@@ -1052,6 +1054,10 @@ def archive_stale_files():
     # List all files recursively, skip the archive subtree
     selector = fs.FileSelector(staging_root, recursive=True)
     all_infos = options.connections.hdfs.connection.get_file_info(selector)
+    LOGGER.debug(f"File information for stale file check. Listing all csv files in staging directory: {staging_root} (except archive subtree: {archive_root})")
+    for info in all_infos:
+        if info.path.endswith('.csv') and not info.path.startswith(archive_root + "/"):
+            LOGGER.debug(f"Found HDFS file: {info.path} ({info.size} bytes)")
     stale = [
         info for info in all_infos
         if info.type == fs.FileType.File
@@ -1112,8 +1118,8 @@ def archive_files(tbl):
 
             src_path = _resolve_staging_path(file_path, staging_root)
 
-            
             info = options.connections.hdfs.connection.get_file_info(src_path)
+            LOGGER.debug(f"File information for archiving {src_path}: {info.type}, {info.path}, {info.size}")
             if info.type != fs.FileType.File:
                 LOGGER.warning(f"Skipping {src_path}; expected a file but found {info.type}")
                 continue

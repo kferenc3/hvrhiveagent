@@ -140,7 +140,7 @@ def test_merge_data_no_truncates_hard_delete(monkeypatch):
 
     calls = [str(c) for c in cursor.execute.call_args_list]
     assert any('MERGE INTO' in c and 'WHEN MATCHED THEN DELETE' in c for c in calls)
-    assert any('INSERT INTO' in c for c in calls)
+    assert any('MERGE INTO' in c and 'WHEN NOT MATCHED THEN INSERT' in c for c in calls)
     assert any('TRUNCATE TABLE' in c and 'orders__b' in c for c in calls)
 
 
@@ -200,7 +200,7 @@ def test_merge_data_truncates_hard_delete(monkeypatch):
 
     calls = [str(c) for c in cursor.execute.call_args_list]
     assert any('TRUNCATE TABLE' in c and 'orders__b' not in c and 'orders' in c for c in calls)
-    assert any('INSERT INTO' in c for c in calls)
+    assert any('MERGE INTO' in c and 'WHEN NOT MATCHED THEN INSERT' in c for c in calls)
     assert any('MERGE INTO' in c and 'WHEN MATCHED THEN DELETE' in c for c in calls)
     assert any('TRUNCATE TABLE' in c and 'orders__b' in c for c in calls)
 

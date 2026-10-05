@@ -1184,7 +1184,7 @@ def merge_data(src_tbl: Tablespec, tgt_tbl: Tablespec):
     except KeyError:
         LOGGER.error(f"Table {tgt_tbl.tbl} not in HVR_TBL_KEYS")
         raise KeyError(f"Table {tgt_tbl.tbl} not in HVR_TBL_KEYS")
-    cols_for_insert = ", ".join(f"`{c}`" for c in [col for col in src_tbl.col_dict.keys() if col in tgt_tbl.col_dict.keys()])
+    insert_cols = [col for col in src_tbl.col_dict.keys() if col in tgt_tbl.col_dict.keys()]
     on_clause = " AND ".join(f"bas_.`{k}` = bur_.`{k}`" for k in keys if k in tgt_tbl.col_dict.keys() and k in src_tbl.col_dict.keys())
     if not on_clause:
         raise ValueError(
@@ -1276,50 +1276,61 @@ def merge_data(src_tbl: Tablespec, tgt_tbl: Tablespec):
         """)
     dels, bef_upd, ins, aft_upd = options.connections.hive.cursor.fetchone()
     
-    extra_cols = []
-    extra_vals = []
+    # Hive's MERGE statement doesn't support an explicit column list on the INSERT
+    # clause (only `WHEN NOT MATCHED THEN INSERT VALUES (...)` is valid) - the values
+    # must be positional and cover every column of the target table, in its defined
+    # order, with the default partition column (if any) last.
+    def _insert_value_expr(col):
+        if col in insert_cols:
+            return f"bur_.`{col}`"
+        if options.isdeleted and col == options.isdeleted:
+            return "0"
+        if options.integ_tstamp and col == options.integ_tstamp:
+            return "bur_.`hvr_change_time`"
+        return "NULL"
 
-    if options.isdeleted and options.isdeleted in tgt_tbl.col_dict:
-        extra_cols.append(f"`{options.isdeleted}`")
-        extra_vals.append("0")
-    
-    if options.integ_tstamp and options.integ_tstamp in tgt_tbl.col_dict:
-        extra_cols.append(f"`{options.integ_tstamp}`")
-        extra_vals.append(f"`hvr_change_time`")
-    
+    insert_values_list = ", ".join(_insert_value_expr(c) for c in tgt_tbl.col_dict.keys())
     # No suffix removal is needed here compared to the insert as merge is always done on the main target
     if has_default_partition(tgt_tbl.tbl):
-        extra_cols.append(f"`partition_date`")
-        extra_vals.append(f"CAST(`hvr_change_time` AS DATE)")
+        insert_values_list += ", CAST(bur_.`hvr_change_time` AS DATE)"
 
-    if extra_cols:
-        insert_col_list = f"({cols_for_insert}, {', '.join(extra_cols)})"
-        insert_select_list = f"{cols_for_insert}, {', '.join(extra_vals)}"
-    else:
-        insert_col_list = f"({cols_for_insert})"
-        insert_select_list = cols_for_insert
-    
-    # Prepare insert statement optional filter on truncate sequence to only insert post truncate changes
-    insert_stmt = f"INSERT INTO `{tgt_tbl.tbl_name}` {insert_col_list}\
-                    SELECT {insert_select_list} FROM ( \
-                        SELECT *, \
-                            ROW_NUMBER() OVER (PARTITION BY {key_partition} ORDER BY `hvr_change_sequence` DESC) AS rn \
-                            FROM `{src_tbl.tbl_name}` \
-                            WHERE 1=1 \
-                            {seq_filter} \
-                        ) latest \
-                    WHERE latest.rn = 1 \
-                    AND `hvr_change_op` in (1, 21, 11, 31, 41, 51, 2, 22, 12, 32, 42, 52)"
+    # Non-key columns get refreshed on a key match instead of being blindly inserted again.
+    # partition_date is excluded: Hive does not allow MERGE/UPDATE to change a partition column.
+    update_set_clauses = [f"`{c}` = bur_.`{c}`" for c in insert_cols if c not in keys]
+    if options.isdeleted and options.isdeleted in tgt_tbl.col_dict:
+        update_set_clauses.append(f"`{options.isdeleted}` = 0")
+    if options.integ_tstamp and options.integ_tstamp in tgt_tbl.col_dict:
+        update_set_clauses.append(f"`{options.integ_tstamp}` = bur_.`hvr_change_time`")
+    when_matched_clause = f"WHEN MATCHED THEN UPDATE SET {', '.join(update_set_clauses)} " if update_set_clauses else ""
+
+    # Prepare insert/update merge, with optional filter on truncate sequence to only process post truncate changes.
+    # A MERGE (instead of a plain INSERT) is required so that rows whose key already exists in the target
+    # (e.g. a retried burst, or an update without a matching before-image delete) are updated in place rather
+    # than inserted as duplicates.
+    insert_merge = f"MERGE INTO `{tgt_tbl.tbl_name}` AS bas_ \
+                    USING ( \
+                        SELECT * FROM ( \
+                            SELECT *, \
+                                ROW_NUMBER() OVER (PARTITION BY {key_partition} ORDER BY `hvr_change_sequence` DESC) AS rn \
+                                FROM `{src_tbl.tbl_name}` \
+                                WHERE 1=1 \
+                                {seq_filter} \
+                            ) latest \
+                        WHERE latest.rn = 1 \
+                        AND `hvr_change_op` in (1, 21, 11, 31, 41, 51, 2, 22, 12, 32, 42, 52) \
+                    ) AS bur_ ON ({on_clause}) \
+                    {when_matched_clause}\
+                    WHEN NOT MATCHED THEN INSERT VALUES ({insert_values_list})"
 
     # Execute truncate if needed
     if truncates > 0:
         options.connections.hive.cursor.execute(f"TRUNCATE TABLE `{tgt_tbl.tbl_name}`")
         LOGGER.info(f"Integrated {truncates} truncate for the table `{tgt_tbl.tbl_name}`.")
     
-    # Execute insert
+    # Execute insert/update merge
 
-    LOGGER.debug(f"Executing: \n {insert_stmt}")
-    options.connections.hive.cursor.execute(insert_stmt)
+    LOGGER.debug(f"Executing: \n {insert_merge}")
+    options.connections.hive.cursor.execute(insert_merge)
     LOGGER.info(f"Integrated {ins+aft_upd} insert(s) for the table `{tgt_tbl.tbl_name}` ({ins} insert(s) and {aft_upd} after update(s))")
     
     if truncates > 0:

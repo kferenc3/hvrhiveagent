@@ -678,6 +678,14 @@ def has_default_partition(tbl: str) -> bool:
                 return False  # table has a manual override
     return bool(options.default_partition)
 
+def _manual_partition_keys(tbl: str) -> List[str]:
+    """Returns the partition key columns set for this table in HVR_HIVEAGENT_PARTKEYS (empty if none)."""
+    keys = []
+    for pk in options.partition_keys.split(';'):
+        if pk.startswith(f"{tbl}:"):
+            keys.extend(pk.split(':')[1].split(','))
+    return keys
+
 def generate_table_name(tbl: str, burst: bool = False, internal: bool = False) -> str:
     if not internal and not burst:
         suffix = "__x"
@@ -1289,14 +1297,18 @@ def merge_data(src_tbl: Tablespec, tgt_tbl: Tablespec):
             return "bur_.`hvr_change_time`"
         return "NULL"
 
-    insert_values_list = ", ".join(_insert_value_expr(c) for c in tgt_tbl.col_dict.keys())
+    # Hive's schema order is: regular columns first, manual partition columns last
+    part_cols = _manual_partition_keys(tgt_tbl.tbl)
+    ordered_cols = [c for c in tgt_tbl.col_dict if c not in part_cols] \
+                 + [c for c in part_cols if c in tgt_tbl.col_dict]
+    insert_values_list = ", ".join(_insert_value_expr(c) for c in ordered_cols)
     # No suffix removal is needed here compared to the insert as merge is always done on the main target
     if has_default_partition(tgt_tbl.tbl):
         insert_values_list += ", CAST(bur_.`hvr_change_time` AS DATE)"
 
     # Non-key columns get refreshed on a key match instead of being blindly inserted again.
-    # partition_date is excluded: Hive does not allow MERGE/UPDATE to change a partition column.
-    update_set_clauses = [f"`{c}` = bur_.`{c}`" for c in insert_cols if c not in keys]
+    # partition_date and manual partition columns are excluded: Hive does not allow MERGE/UPDATE to change a partition column.
+    update_set_clauses = [f"`{c}` = bur_.`{c}`" for c in insert_cols if c not in keys and c not in part_cols]
     if options.isdeleted and options.isdeleted in tgt_tbl.col_dict:
         update_set_clauses.append(f"`{options.isdeleted}` = 0")
     if options.integ_tstamp and options.integ_tstamp in tgt_tbl.col_dict:

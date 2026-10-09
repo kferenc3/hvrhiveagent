@@ -243,3 +243,74 @@ def test_merge_data_final_call_truncates_burst_table(monkeypatch):
     last_call = str(cursor.execute.call_args_list[-1])
     assert 'TRUNCATE TABLE' in last_call
     assert 'orders__b' in last_call
+
+
+# ---------------------------------------------------------------------------
+# merge_data - partition column handling
+# ---------------------------------------------------------------------------
+
+def _run_merge_with_partitions(monkeypatch, tgt_cols, partition_keys='', default_partition=False,
+                               isdeleted='', integ_tstamp=''):
+    """Runs merge_data against a mocked cursor and returns the insert/update MERGE statement."""
+    opts = make_options()
+    opts.partition_keys = partition_keys
+    opts.default_partition = default_partition
+    opts.isdeleted = isdeleted
+    opts.integ_tstamp = integ_tstamp
+    monkeypatch.setattr(hvrhiveagent, 'options', opts, raising=False)
+
+    src = make_tablespec(
+        'orders', 'orders__b',
+        {'id': 'int', 'region': 'varchar(20)', 'name': 'varchar(50)', 'hvr_change_op': 'int',
+         'hvr_change_sequence': 'varchar(45)', 'hvr_change_time': 'timestamp'},
+        internal=True, burst=True,
+    )
+    tgt = make_tablespec('orders', 'orders', tgt_cols, internal=True, burst=False)
+    cursor = opts.connections.hive.cursor
+    cursor.fetchone.side_effect = [(0, 0, 1, 0, 0), (0, 0, 1, 0)]
+
+    hvrhiveagent.merge_data(src, tgt)
+
+    return next(c.args[0] for c in cursor.execute.call_args_list if 'WHEN NOT MATCHED' in c.args[0])
+
+
+def test_merge_data_manual_partition_key_values_in_hive_order(monkeypatch):
+    """Hive puts partition columns last, so the positional VALUES list must too."""
+    stmt = _run_merge_with_partitions(
+        monkeypatch,
+        {'id': 'int', 'region': 'varchar(20)', 'name': 'varchar(50)'},
+        partition_keys='orders:region',
+    )
+    assert 'INSERT VALUES (bur_.`id`, bur_.`name`, bur_.`region`)' in stmt
+
+
+def test_merge_data_manual_partition_key_with_soft_delete_and_integ_tstamp(monkeypatch):
+    stmt = _run_merge_with_partitions(
+        monkeypatch,
+        {'id': 'int', 'name': 'varchar(50)', 'region': 'varchar(20)',
+         'hvr_is_deleted': 'smallint', 'hvr_integ_tstamp': 'timestamp'},
+        partition_keys='orders:region',
+        isdeleted='hvr_is_deleted',
+        integ_tstamp='hvr_integ_tstamp',
+    )
+    assert 'INSERT VALUES (bur_.`id`, bur_.`name`, 0, bur_.`hvr_change_time`, bur_.`region`)' in stmt
+
+
+def test_merge_data_manual_partition_key_not_updated(monkeypatch):
+    """Hive does not allow MERGE/UPDATE to change a partition column."""
+    stmt = _run_merge_with_partitions(
+        monkeypatch,
+        {'id': 'int', 'region': 'varchar(20)', 'name': 'varchar(50)'},
+        partition_keys='orders:region',
+    )
+    assert '`name` = bur_.`name`' in stmt
+    assert '`region` = bur_.`region`' not in stmt
+
+
+def test_merge_data_default_partition_date_stays_last(monkeypatch):
+    stmt = _run_merge_with_partitions(
+        monkeypatch,
+        {'id': 'int', 'region': 'varchar(20)', 'name': 'varchar(50)'},
+        default_partition=True,
+    )
+    assert 'INSERT VALUES (bur_.`id`, bur_.`region`, bur_.`name`, CAST(bur_.`hvr_change_time` AS DATE))' in stmt

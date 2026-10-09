@@ -11,16 +11,28 @@
 #   
 # DESCRIPTION
 #     This script can be used to refresh and integrate data into HIVE ACID tables from HDFS.
-#     Generate keys with: 
+#     HVR calls it as an AgentPlugin at the end of every integrate cycle (integ_end) and refresh (refr_write_end).
+#     Other modes, or cycles without tables, are ignored.
+#     The channel must be a TimeKey channel writing CSV files to HDFS, with the channel name in the file path:
+#       RenameExpression={hvr_chn_name}/{hvr_tbl_name}/{hvr_integ_tstamp}.csv
+#     See README.md ("Channel setup requirements") for details.
+#     Example action:
+#       AgentPlugin /Command=/home/fivetran/hvr_config/plugin/agent/hvrhiveagent.py /UserArgument="-r -d hvr_is_deleted -t hvr_integ_tstamp -p"
+#     Generate keys with:
 #     openssl genpkey -algorithm RSA -out private.pem -pkeyopt rsa_keygen_bits:2048
 #     openssl rsa -in private.pem -RSAPublicKey_out -out public.pem
+#     The private key must not be passphrase-protected.
 #
 # OPTIONS
-#     -r - create (re-create tables during refresh)
-#     -p - use 'partition_date' as the default partitioning column. If this is set an additional column is added to the target with values derived from hvr_integ_tstamp
+#     -r - drop and re-create the Hive tables during refresh. Without -r a refresh creates missing tables, re-creates tables whose
+#          definition differs from HVR and truncates the target table before loading
+#     -p - use 'partition_date' as the default partitioning column. If this is set an additional column is added to the target with values derived from
+#          hvr_integ_tstamp (delivered in the hvr_change_time column of a TimeKey channel)
 #          This can be overridden for some (or all) tables using the HVR_HIVEAGENT_PARTKEYS variable
 #     -d [column name] - turn on soft-delete mode. The name of the soft-delete column is an optional argument. The default is `hvr_is_deleted`
-#     -t [column name] - add integ_timestamp column to the target table. The name of the column is an optional argument. The default value is `hvr_change_time`
+#          The column is a smallint: deleted rows are flagged 1, live rows are 0
+#     -t [column name] - add a timestamp column to the target table holding the integrate timestamp (hvr_integ_tstamp, taken from hvr_change_time).
+#          The name of the column is an optional argument. The default value is `hvr_change_time`
 #     WARNING! -d and -t should be added as separate flags. Combined short flags (e.g.: -rdt) could lead to unexpected results.
 #      
 #
@@ -35,31 +47,43 @@
 #           2 - Detailed debug level tracing
 #
 #     HVR_HIVEAGENT_HVRCONNECT (mandatory)
-#        The connection string to the HVR hub in the following format encrypted: <uri> <username> refr/pwd <secret>.
-#        E.g: The string with password authentication: http://localhost:4341 hubuser pwd password. This string has to be encrypted using the hvr_pwd_encrypt.py function.
+#        Encrypted hub connection string. It decrypts to: <uri> <username> pwd|refr <secret>
+#        pwd|refr is a literal switch that tells the agent which authentication to use, it is not the secret itself:
+#          pwd  - password authentication, <secret> is the password
+#          refr - refresh token authentication, <secret> is the refresh token
+#        E.g. with password authentication: http://localhost:4341 hubuser pwd password
+#        Create the value with hvr_pwd_encrypt.py. Its message argument is "<uri> <username> pwd" or "<uri> <username> refr" (the literal
+#        switch, not the secret). The script prompts for the secret and appends it before encrypting. The secret must not contain spaces.
 #        The resulting encrypted string should be the value of this variable
 #
 #     HVR_HIVEAGENT_VERIFYSSL (optional)
-#        0                 - False
-#        1                 - True (default)
-#        Path to CA bundle - If provided, SSL will be verified using the provided CA bundle. This allows for SSL verification even with self-signed certificates.    
-#        If not provided then it is assumed true. Used for SSL certificate verification when connecting to an HTTPS enabled hubserver
+#        Unset (default)   - the HVR truststore /hvr/hvr6/hvr_config/etc/cert/cm-auto-global_truststore.pem is used for both the hub and Hive
+#        1                 - the hub is verified against the system CA store. Hive still uses the default truststore
+#        0                 - hub certificate verification is disabled. Hive still requires the default truststore file to exist and is still
+#                            verified when a password is configured
+#        Path to CA bundle - Any other value is used as the CA bundle for both the hub and Hive. This allows for SSL verification even with self-signed certificates.
 #        
 #     HVR_HIVEAGENT_STAGINGDB (mandatory)
-#        HVR staging area in HDFS that the database can reach. E.g. hdfs://hostname:port/path
+#        Full hdfs://hostname:port/path URI of the channel's HDFS staging directory. The path must end with the channel name,
+#        e.g. hdfs://localhost:9000/data/hvr6/warehouse/hive_plugin/ora19_hdfs
+#        The external tables are created on <this path>/<table>/. At the start of every cycle any .csv file under this path that is not in the
+#        current cycle's file list is moved to _hvr_archive/, so do not use the directory for anything else.
 #            
 #     HVR_HIVEAGENT_DISTKEYS
 #         Key-pair values of distribution keys for each table. Tables are separated by ';', keys by ','
 #         E.g.: tbl1:key1,key2;tbl2:key1,key2,key3
+#         Without an entry the distribution key columns defined in HVR are used, then the primary key, then the first column
 #
 #     HVR_HIVEAGENT_PARTKEYS
 #         Key-pair values of partition keys for each table. Tables are separated by ';', keys by ','
 #         E.g.: tbl1:key1,key2;tbl2:key1,key2,key3
+#         Tables listed here are partitioned by these columns and do not get the default 'partition_date' column (-p)
 #
 #     HVR_HIVEAGENT_HIVECONNECT
 #        Base64 text returned by `hvr_pwd_encrypt.py`. 
 #        Decrypts to `host port database username [password]` where password is optional. 
 #        Host should be `zookeeper` if the service discovery is zookeeper
+#        With a password the agent connects with LDAP over SSL. Without a password it connects without authentication and without SSL. Kerberos is not supported
 #     
 #     HVR_HIVEAGENT_DATABASE
 #        Hive database to use for the target tables. This variable is optional. Its main purpose is to override the target database specified in the hive connect string, 
@@ -71,18 +95,18 @@
 #        E.g.: host1:port,host2:2181,host3:2181
 #
 #     HDFS_HOST (mandatory)
-#       Hostname or IP address of the HDFS location
+#       Hostname or IP address of the HDFS location. HDFS is accessed as the Hive username from the hive connect string
 # 
-#     HDFS_PORT (mandatory)
-#       HDFS port number
+#     HDFS_PORT (optional)
+#       HDFS port number. Defaults to 9000
 # 
-#     HVR_ENCRYPT_PRIVKEY
+#     HVR_ENCRYPT_PRIVKEY (mandatory)
 #       Private key path
 # 
-#     HVR_ENCRYPY_PUBKEY
+#     HVR_ENCRYPT_PUBKEY (mandatory)
 #       Public key path
 #
-#     HVR_FILE_LOC, HVR_FILE_NAMES, HVR_TBL_NAMES, HVR_BASE_NAMES, HVR_TBL_KEYS
+#     HVR_HUB, HVR_FILE_LOC, HVR_FILE_NAMES, HVR_TBL_NAMES, HVR_BASE_NAMES, HVR_TBL_KEYS, HVR_COL_NAMES
 #       Standard HVR environment variables provided automatically during runtime.
 # 
 # CHANGE_LOG

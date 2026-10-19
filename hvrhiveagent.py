@@ -1249,8 +1249,8 @@ def merge_data(src_tbl: Tablespec, tgt_tbl: Tablespec):
     # Temporary                                                                                     #
     # Disable map-join optimization to prevent OOM during MERGE on large burst tables.              #
     # Remove once the cluster is tuned with sufficient memory for broadcast joins.                  #
-    options.connections.hive.cursor.execute("SET hive.auto.convert.join=false")                     #
-    options.connections.hive.cursor.execute("SET hive.auto.convert.join.noconditionaltask=false")   #
+    # options.connections.hive.cursor.execute("SET hive.auto.convert.join=false")                     #
+    # options.connections.hive.cursor.execute("SET hive.auto.convert.join.noconditionaltask=false")   #
     #################################################################################################
 
     # If there is a truncate determine its sequence, otherwise prepare a delete

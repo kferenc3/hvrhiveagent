@@ -193,7 +193,7 @@ def test_merge_data_truncates_hard_delete(monkeypatch):
     cursor.fetchone.side_effect = [
         (0, 0, 2, 1, 1),   # initial stats: truncates=1
         ('seq_123',),       # trunc_seq
-        (0, 0, 2, 1),       # post-trunc stats
+        (1, 0, 2, 1),       # post-trunc stats: 1 real delete after the truncate
     ]
 
     hvrhiveagent.merge_data(src, tgt)
@@ -202,6 +202,30 @@ def test_merge_data_truncates_hard_delete(monkeypatch):
     assert any('TRUNCATE TABLE' in c and 'orders__b' not in c and 'orders' in c for c in calls)
     assert any('MERGE INTO' in c and 'WHEN NOT MATCHED THEN INSERT' in c for c in calls)
     assert any('MERGE INTO' in c and 'WHEN MATCHED THEN DELETE' in c for c in calls)
+    assert any('TRUNCATE TABLE' in c and 'orders__b' in c for c in calls)
+
+
+def test_merge_data_truncates_hard_delete_skips_delete_merge_when_no_deletes(monkeypatch):
+    opts = make_options()
+    opts.isdeleted = ''
+    opts.integ_tstamp = ''
+    opts.default_partition = False
+    monkeypatch.setattr(hvrhiveagent, 'options', opts, raising=False)
+
+    src, tgt = make_src_tgt_for_merge()
+    cursor = opts.connections.hive.cursor
+    cursor.fetchone.side_effect = [
+        (0, 0, 2, 1, 1),   # initial stats: truncates=1
+        ('seq_123',),       # trunc_seq
+        (0, 0, 2, 1),       # post-trunc stats: no real deletes after the truncate
+    ]
+
+    hvrhiveagent.merge_data(src, tgt)
+
+    calls = [str(c) for c in cursor.execute.call_args_list]
+    assert any('TRUNCATE TABLE' in c and 'orders__b' not in c and 'orders' in c for c in calls)
+    assert any('MERGE INTO' in c and 'WHEN NOT MATCHED THEN INSERT' in c for c in calls)
+    assert not any('WHEN MATCHED THEN DELETE' in c for c in calls)
     assert any('TRUNCATE TABLE' in c and 'orders__b' in c for c in calls)
 
 

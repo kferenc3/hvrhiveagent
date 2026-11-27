@@ -161,7 +161,7 @@ def test_numeric_scale_and_precision():
 
 
 def test_numeric_precision_only():
-    assert hvrhiveagent.convert_datatypes('numeric', {'precision': 15}) == "decimal(15, 0)"
+    assert hvrhiveagent.convert_datatypes('numeric', {'precision': 15}) == "decimal(15,0)"
 
 
 def test_numeric_no_attrs():

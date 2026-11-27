@@ -446,6 +446,7 @@ class HiveClient(BaseClient):
         self.password = parsed.get('password','')
         self.connection = self.init_connection()
         self.cursor = self.connection.cursor()
+        self.cursor.execute("SET hive.query.timeout.seconds=43200")
 
     def init_connection(self):
         cert_path = self.options.verify_ssl if isinstance(self.options.verify_ssl, str) else CA_TRUSTSTORE_PATH
@@ -1021,7 +1022,7 @@ def convert_datatypes(dtype, attrs):
         if scale and precision:
             return f"decimal({precision},{scale})"
         elif precision:
-            return f"decimal({precision}, 0)"
+            return f"decimal({precision},0)"
         else:
             return "double"
     else:
@@ -1288,25 +1289,27 @@ def merge_data(src_tbl: Tablespec, tgt_tbl: Tablespec):
                             ) t WHERE rn = 1 \
                         ) AS bur_ ON ({on_clause}) \
                         WHEN MATCHED THEN DELETE"
-        LOGGER.debug(f"Executing: \n {delete_merge}")
-        options.connections.hive.cursor.execute(delete_merge)
-        #TODO fix logging
-        LOGGER.info(f"Integrated {dels} delete(s) for the table `{tgt_tbl.tbl_name}`")
+
+        if dels + bef_upd > 0:
+            LOGGER.debug(f"Executing: \n {delete_merge}")
+            options.connections.hive.cursor.execute(delete_merge)
+            LOGGER.info(f"Integrated {dels + bef_upd} delete(s) ({dels} deletes, {bef_upd} before update) for the table `{tgt_tbl.tbl_name}`")
     
     seq_filter = f"AND `hvr_change_sequence` > '{trunc_seq}'" if trunc_seq else ""
-    
-    # Refresh stats if there was a truncate, to only log post truncate changes
-    options.connections.hive.cursor.execute(f"""
-        SELECT
-            COUNT(CASE WHEN `hvr_change_op` IN (0,10,20,30)          THEN 1 END),
-            COUNT(CASE WHEN `hvr_change_op` IN (3,4,13)              THEN 1 END),
-            COUNT(CASE WHEN `hvr_change_op` IN (1,21,11,31,41,51)    THEN 1 END),
-            COUNT(CASE WHEN `hvr_change_op` IN (2,22,12,32,42,52)    THEN 1 END)
-        FROM {options.connections.hive.database}.`{src_tbl.tbl_name}`
-        WHERE 1=1
-        {seq_filter}
-        """)
-    dels, bef_upd, ins, aft_upd = options.connections.hive.cursor.fetchone()
+
+    if truncates > 0:
+        # Refresh stats if there was a truncate, to only log post truncate changes
+        options.connections.hive.cursor.execute(f"""
+            SELECT
+                COUNT(CASE WHEN `hvr_change_op` IN (0,10,20,30)          THEN 1 END),
+                COUNT(CASE WHEN `hvr_change_op` IN (3,4,13)              THEN 1 END),
+                COUNT(CASE WHEN `hvr_change_op` IN (1,21,11,31,41,51)    THEN 1 END),
+                COUNT(CASE WHEN `hvr_change_op` IN (2,22,12,32,42,52)    THEN 1 END)
+            FROM {options.connections.hive.database}.`{src_tbl.tbl_name}`
+            WHERE 1=1
+            {seq_filter}
+            """)
+        dels, bef_upd, ins, aft_upd = options.connections.hive.cursor.fetchone()
     
     # Hive's MERGE statement doesn't support an explicit column list on the INSERT
     # clause (only `WHEN NOT MATCHED THEN INSERT VALUES (...)` is valid) - the values
@@ -1362,12 +1365,12 @@ def merge_data(src_tbl: Tablespec, tgt_tbl: Tablespec):
     if truncates > 0:
         options.connections.hive.cursor.execute(f"TRUNCATE TABLE `{tgt_tbl.tbl_name}`")
         LOGGER.info(f"Integrated {truncates} truncate for the table `{tgt_tbl.tbl_name}`.")
-    
-    # Execute insert/update merge
 
-    LOGGER.debug(f"Executing: \n {insert_merge}")
-    options.connections.hive.cursor.execute(insert_merge)
-    LOGGER.info(f"Integrated {ins+aft_upd} insert(s) for the table `{tgt_tbl.tbl_name}` ({ins} insert(s) and {aft_upd} after update(s))")
+    if ins + aft_upd > 0:
+        # Execute insert/update merge
+        LOGGER.debug(f"Executing: \n {insert_merge}")
+        options.connections.hive.cursor.execute(insert_merge)
+        LOGGER.info(f"Integrated {ins+aft_upd} insert(s) for the table `{tgt_tbl.tbl_name}` ({ins} insert(s) and {aft_upd} after update(s))")
     
     if truncates > 0:
         # Post truncate we only need to delete real deletes as before-updates are handled by the truncate
@@ -1403,9 +1406,10 @@ def merge_data(src_tbl: Tablespec, tgt_tbl: Tablespec):
                         AND `hvr_change_op` IN (0,10,20,30) \
                         ) AS bur_ ON ({on_clause}) \
                         WHEN MATCHED THEN DELETE"
-        LOGGER.debug(f"Executing: \n {post_truncate_delete_merge}")
-        options.connections.hive.cursor.execute(post_truncate_delete_merge)
-        LOGGER.info(f"Integrated {dels+bef_upd} delete(s) for the table `{tgt_tbl.tbl_name}` ({dels} delete(s) and {bef_upd} before update(s))")
+        if dels > 0:
+            LOGGER.debug(f"Executing: \n {post_truncate_delete_merge}")
+            options.connections.hive.cursor.execute(post_truncate_delete_merge)
+            LOGGER.info(f"Integrated {dels} delete(s) for the table `{tgt_tbl.tbl_name}` ({dels} delete(s))")
 
     options.connections.hive.cursor.execute(f"TRUNCATE TABLE `{src_tbl.tbl_name}`")
     LOGGER.debug(f"Truncated burst table `{src_tbl.tbl_name}`")
@@ -1429,15 +1433,18 @@ def compare_definition(spec: Tablespec) -> int:
     1 - Table doesn't exist - CREATE
     2 - Definition mismatch - DROP & RECREATE
     '''
+    
     if table_exists(options.connections.hive.database, spec.tbl_name):
         db_cols = describe_table(options.connections.hive.database, spec.tbl_name)
-        # col_dict, _ = generate_column_dict(t)
-        for col, dtype in db_cols.items():
-            if col in spec.col_dict.keys():
-                if dtype == spec.col_dict[col].split(' ')[0]: # Compare only the base data type, ignore additional attributes like NOT NULL for this check
+    
+        spec_cols = {c.lower(): v for c, v in spec.col_dict.items()}
+        db_cols_l = {c.lower(): t for c, t in db_cols.items()}
+        for col, dtype in db_cols_l.items():
+            if col in spec_cols:
+                if dtype == spec_cols[col].split(' ')[0]: # Compare only the base data type, ignore additional attributes like NOT NULL for this check
                     continue
                 else:
-                    LOGGER.warning(f"Table {spec.tbl_name} has to be dropped and recreated due to data type mismatch: {col}: {dtype} != {spec.col_dict[col]}")
+                    LOGGER.warning(f"Table {spec.tbl_name} has to be dropped and recreated due to data type mismatch: {col}: {dtype} != {spec_cols[col]}")
                     return 2
             elif col == 'partition_date': # Ignore partition column, as it will not be part of the HVR definition
                 continue
@@ -1446,8 +1453,8 @@ def compare_definition(spec: Tablespec) -> int:
             else:
                 LOGGER.warning(f"Table {spec.tbl_name} has to be dropped and recreated due to column mismatch: {col} not in HVR definition")
                 return 2
-        for col in spec.col_dict:
-            if col not in db_cols:
+        for col in spec_cols:
+            if col not in db_cols_l:
                 LOGGER.warning(f"Table {spec.tbl_name} missing column {col}, recreating")
                 return 2
                     

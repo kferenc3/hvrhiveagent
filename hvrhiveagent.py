@@ -446,7 +446,14 @@ class HiveClient(BaseClient):
         self.password = parsed.get('password','')
         self.connection = self.init_connection()
         self.cursor = self.connection.cursor()
-        self.cursor.execute("SET hive.query.timeout.seconds=43200")
+        try:
+            self.cursor.execute("SET hive.query.timeout.seconds=43200")
+        except Exception as e:
+            LOGGER.warning(
+                "Could not set hive.query.timeout.seconds (%s: %s). Continuing without a "
+                "client-side query timeout; a stuck query will block this agent until "
+                "HiveServer2 or HVR kills it. Configure the timeout server-side.",
+                type(e).__name__, e)
 
     def init_connection(self):
         cert_path = self.options.verify_ssl if isinstance(self.options.verify_ssl, str) else CA_TRUSTSTORE_PATH

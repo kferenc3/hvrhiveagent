@@ -26,6 +26,7 @@
 - Apache Hive 3.1.3 with ACID enabled: `hive.txn.manager=org.apache.hadoop.hive.ql.lockmgr.DbTxnManager`, `hive.support.concurrency=true` and `hive.exec.dynamic.partition.mode=nonstrict`. The agent does not set these itself.
 - Hive authentication: if the Hive connection string includes a password, the agent connects with LDAP over SSL (certificate and hostname are verified). Without a password it connects without authentication and without SSL. Kerberos is not supported.
 - During `MERGE` the agent sets `hive.auto.convert.join=false` for its own Hive session to avoid out-of-memory errors on large burst tables.
+- Query timeout: at startup the agent tries `SET hive.query.timeout.seconds=43200` (12 hours) for its own Hive session. If HiveServer2 rejects the setting (for example because it is in `hive.conf.restricted.list`), the agent logs a warning and continues **without** a client-side timeout. In that case a stuck query, such as a single hung Tez task during `MERGE`, blocks the agent indefinitely. Set `hive.query.timeout.seconds` in the HiveServer2 `hive-site.xml` instead; a value of 900–1800 seconds is enough for normal integrate cycles, and refresh runs on large tables may need more.
 - RSA key pair (private + public) in PEM format for encrypting hub credentials (see [Key Management](#key-management)).
 
 ## Python Dependencies
@@ -219,12 +220,13 @@ To invoke the script locally for debugging, set the required environment variabl
 - **Integrate without a prior refresh:** an integrate cycle fails with `Target base table <name> doesn't exist` if no refresh has created the target table yet.
 
 ### Failures and re-runs
-Any error makes the script exit with a non-zero status, so HVR marks the job as failed and retries it. Tables are processed one at a time, and a table's files are archived only after its data has been loaded and merged. The merge updates rows that already exist in the target instead of inserting duplicates, so retrying a failed cycle is designed not to create duplicate rows. Tables processed before the failure stay integrated.
+Any error makes the script exit with a non-zero status, so HVR marks the job as failed and retries it, unless a Hive query hangs and no query timeout is in effect (see [Requirements](#requirements)). Tables are processed one at a time, and a table's files are archived only after its data has been loaded and merged. The merge updates rows that already exist in the target instead of inserting duplicates, so retrying a failed cycle is designed not to create duplicate rows. Tables processed before the failure stay integrated.
 
 ## Logging & troubleshooting
 - Logs are emitted to stdout with timestamps and the logger name `hvrhiveagent`. Adjust verbosity with `HVR_HIVEAGENT_TRACE`.
 - When API authentication fails, confirm that `HVR_ENCRYPT_PRIVKEY` points to the correct file and that it is readable by the runtime user.
 - SSL issues against the hub frequently stem from missing CA bundles; provide the bundle path in `HVR_HIVEAGENT_VERIFYSSL` or temporarily set it to `0` (not recommended for production).
+- `Could not set hive.query.timeout.seconds (...)` warning: the Hive server refused the session-level timeout. The agent still runs, but a hung Hive query will not be cancelled automatically. Ask the Hive administrator to configure `hive.query.timeout.seconds` server-side. The exception text in the warning shows why it was refused.
 
 ## Tests
 Run the pytest suite from the repository root:
